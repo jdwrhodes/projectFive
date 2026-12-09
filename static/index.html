@@ -234,9 +234,20 @@
   <script>
     "use strict";
 
-    // The page can be opened directly from disk (file://) against a local
-    // server, in which case the API lives on the default port.
-    const API_BASE = location.protocol === "file:" ? "http://127.0.0.1:8000" : "";
+    // Where the API lives:
+    // - opened from disk (file://): the local server's default port
+    // - served at the root: same origin
+    // - served under a path-prefix proxy (e.g. code-server's /proxy/8000/):
+    //   keep the prefix so requests are routed back to this app
+    const API_BASE = (() => {
+      if (location.protocol === "file:") return "http://127.0.0.1:8000";
+      const u = new URL(location.href);
+      let path = u.pathname;
+      const last = path.slice(path.lastIndexOf("/") + 1);
+      if (last.includes(".")) path = path.slice(0, path.length - last.length - 1);
+      if (path.endsWith("/static")) path = path.slice(0, -"/static".length);
+      return u.origin + path.replace(/\/+$/, "");
+    })();
     const STRIPES = 100;     // how many recent checks to draw per monitor
     const REFRESH_MS = 5000;
 
