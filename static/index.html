@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Uptime — projectFive</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --up: #4ade80;
+      --up-dim: #166534;
+      --down: #f87171;
+      --down-dim: #7f1d1d;
+      color-scheme: dark;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+
+    .wrap {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 2rem 1rem 3rem;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.6rem;
+      letter-spacing: 0.15em;
+      text-transform: uppercase;
+      color: var(--up);
+    }
+
+    .subtitle {
+      margin: 0.25rem 0 0.9rem;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    .summary { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+
+    .chip {
+      padding: 0.2rem 0.65rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+
+    .chip b.up { color: var(--up); }
+    .chip b.down { color: var(--down); }
+
+    .banner {
+      background: var(--down-dim);
+      border: 1px solid var(--down);
+      border-radius: 8px;
+      padding: 0.6rem 0.9rem;
+      margin: 1rem 0;
+      font-size: 0.9rem;
+    }
+
+    .add-panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1rem;
+      margin-bottom: 1.25rem;
+    }
+
+    #add-form { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+
+    #add-form input,
+    #add-form select {
+      padding: 0.5rem 0.6rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+    }
+
+    #add-form input[name="name"] { flex: 1 1 160px; }
+    #add-form input[name="url"] { flex: 2 1 260px; }
+
+    #add-form button {
+      padding: 0.5rem 1rem;
+      border-radius: 8px;
+      border: 1px solid var(--up-dim);
+      background: var(--up-dim);
+      color: var(--text);
+      font: inherit;
+      cursor: pointer;
+    }
+
+    #add-form button:hover { filter: brightness(1.25); }
+
+    .form-error {
+      color: var(--down);
+      margin: 0.6rem 0 0;
+      font-size: 0.9rem;
+    }
+
+    #monitors { display: flex; flex-direction: column; gap: 0.75rem; }
+
+    .row {
+      display: flex;
+      gap: 1rem;
+      align-items: center;
+      flex-wrap: wrap;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0.9rem 1rem;
+    }
+
+    .info { flex: 1 1 260px; min-width: 240px; }
+
+    .name-line { display: flex; align-items: center; gap: 0.5rem; }
+
+    .name { font-weight: 600; }
+
+    .url {
+      display: block;
+      max-width: 100%;
+      color: var(--muted);
+      font-size: 0.85rem;
+      text-decoration: none;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .url:hover { color: var(--text); text-decoration: underline; }
+
+    .stats { color: var(--muted); font-size: 0.85rem; margin-top: 0.35rem; }
+
+    .last-error {
+      color: var(--down);
+      font-size: 0.8rem;
+      margin-top: 0.25rem;
+      word-break: break-word;
+    }
+
+    .pill {
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      white-space: nowrap;
+    }
+
+    .pill.up { background: var(--up-dim); color: var(--up); }
+    .pill.down { background: var(--down-dim); color: var(--down); }
+    .pill.pending { background: var(--border); color: var(--muted); }
+
+    .stripes {
+      flex: 2 1 320px;
+      display: flex;
+      gap: 2px;
+      height: 34px;
+      align-items: stretch;
+    }
+
+    .stripe { flex: 1 1 0; min-width: 2px; border-radius: 2px; }
+    .stripe.ok { background: var(--up); opacity: 0.85; }
+    .stripe.bad { background: var(--down); }
+
+    .actions { display: flex; gap: 0.4rem; }
+
+    .actions button {
+      padding: 0.35rem 0.7rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+      font-size: 0.85rem;
+      cursor: pointer;
+    }
+
+    .actions button:hover { border-color: var(--muted); }
+    .actions button:disabled { opacity: 0.5; cursor: default; }
+    .actions .delete:hover { border-color: var(--down); color: var(--down); }
+
+    .empty { color: var(--muted); text-align: center; padding: 2rem 0; }
+
+    footer { margin-top: 1.5rem; color: var(--muted); font-size: 0.8rem; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header>
+      <h1>Uptime</h1>
+      <p class="subtitle">projectFive — a self-hosted status page</p>
+      <div id="summary" class="summary" hidden></div>
+    </header>
+
+    <div id="banner" class="banner" hidden></div>
+
+    <section class="add-panel">
+      <form id="add-form" autocomplete="off">
+        <input name="name" placeholder="Name — e.g. my blog" required maxlength="80">
+        <input name="url" type="url" placeholder="https://example.com" required>
+        <select name="interval_seconds" title="Check interval">
+          <option value="30">every 30 s</option>
+          <option value="60" selected>every 1 min</option>
+          <option value="300">every 5 min</option>
+          <option value="900">every 15 min</option>
+        </select>
+        <button type="submit">Add monitor</button>
+      </form>
+      <p id="form-error" class="form-error" hidden></p>
+    </section>
+
+    <section id="monitors"></section>
+    <p id="empty" class="empty" hidden>No monitors yet — add one above.</p>
+
+    <footer>Auto-refreshes every 5 s · last updated <span id="updated">never</span></footer>
+  </main>
+
+  <script>
+    "use strict";
+
+    // The page can be opened directly from disk (file://) against a local
+    // server, in which case the API lives on the default port.
+    const API_BASE = location.protocol === "file:" ? "http://127.0.0.1:8000" : "";
+    const STRIPES = 100;     // how many recent checks to draw per monitor
+    const REFRESH_MS = 5000;
+
+    const $ = (id) => document.getElementById(id);
+    const monitorsEl = $("monitors");
+    const emptyEl = $("empty");
+    const summaryEl = $("summary");
+    const bannerEl = $("banner");
+    const formEl = $("add-form");
+    const formErrorEl = $("form-error");
+    const updatedEl = $("updated");
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    async function api(path, options) {
+      const res = await fetch(API_BASE + path, options);
+      if (res.status === 204) return null;
+      let body = null;
+      try { body = await res.json(); } catch { /* non-JSON response */ }
+      if (!res.ok) {
+        let detail = `${res.status} ${res.statusText}`;
+        if (body && body.detail) {
+          detail = typeof body.detail === "string"
+            ? body.detail
+            : JSON.stringify(body.detail);
+        }
+        throw new Error(detail);
+      }
+      return body;
+    }
+
+    function ago(ts) {
+      const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+      if (s < 60) return `${s} s ago`;
+      if (s < 3600) return `${Math.round(s / 60)} min ago`;
+      if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+      return `${Math.round(s / 86400)} d ago`;
+    }
+
+    function fmtInterval(s) {
+      if (s >= 60) return `${Math.round(s / 60)} min`;
+      return `${s} s`;
+    }
+
+    function showBanner(message) {
+      bannerEl.textContent = message;
+      bannerEl.hidden = false;
+    }
+
+    function renderRow(monitor, checks) {
+      const row = el("div", "row");
+
+      // Left: name, pill, URL, stats, last error.
+      const info = el("div", "info");
+      const nameLine = el("div", "name-line");
+      nameLine.appendChild(el("span", "name", monitor.name));
+
+      const last = monitor.last_check;
+      let pillClass = "pending";
+      let pillText = "NO DATA";
+      let pillTitle = "No checks yet";
+      if (last) {
+        if (last.ok) {
+          pillClass = "up";
+          pillText = `UP · ${last.status_code}`;
+          pillTitle = `HTTP ${last.status_code} in ${Math.round(last.latency_ms)} ms`;
+        } else {
+          pillClass = "down";
+          pillText = last.status_code ? `DOWN · ${last.status_code}` : "DOWN";
+          pillTitle = last.error || "failed";
+        }
+      }
+      const pill = el("span", `pill ${pillClass}`, pillText);
+      pill.title = pillTitle;
+      nameLine.appendChild(pill);
+      info.appendChild(nameLine);
+
+      const url = el("a", "url", monitor.url);
+      url.href = monitor.url;
+      url.target = "_blank";
+      url.rel = "noopener";
+      url.title = monitor.url;
+      info.appendChild(url);
+
+      const stats = [];
+      if (monitor.uptime_pct !== null) stats.push(`${monitor.uptime_pct.toFixed(1)}% up`);
+      else stats.push("no checks yet");
+      if (monitor.avg_latency_ms !== null) stats.push(`avg ${Math.round(monitor.avg_latency_ms)} ms`);
+      if (last) stats.push(`checked ${ago(last.ts)}`);
+      stats.push(`every ${fmtInterval(monitor.interval_seconds)}`);
+      info.appendChild(el("div", "stats", stats.join(" · ")));
+
+      if (last && !last.ok && last.error) {
+        info.appendChild(el("div", "last-error", last.error));
+      }
+
+      // Middle: stripe history (oldest → newest, left to right).
+      const stripes = el("div", "stripes");
+      stripes.title = `last ${checks.length} checks`;
+      for (const c of checks) {
+        const when = new Date(c.ts * 1000).toLocaleString();
+        const detail = c.ok
+          ? `HTTP ${c.status_code} · ${Math.round(c.latency_ms ?? 0)} ms`
+          : c.error || "failed";
+        const stripe = el("div", `stripe ${c.ok ? "ok" : "bad"}`);
+        stripe.title = `${when} — ${detail}`;
+        stripes.appendChild(stripe);
+      }
+
+      // Right: actions.
+      const actions = el("div", "actions");
+
+      const checkBtn = el("button", null, "Check now");
+      checkBtn.addEventListener("click", async () => {
+        checkBtn.disabled = true;
+        checkBtn.textContent = "Checking…";
+        try {
+          await api(`/api/monitors/${monitor.id}/check`, { method: "POST" });
+          await refresh();
+        } catch (err) {
+          showBanner(`Check failed: ${err.message}`);
+        } finally {
+          checkBtn.disabled = false;
+          checkBtn.textContent = "Check now";
+        }
+      });
+
+      const deleteBtn = el("button", "delete", "Delete");
+      deleteBtn.addEventListener("click", async () => {
+        if (!confirm(`Delete "${monitor.name}" and its check history?`)) return;
+        try {
+          await api(`/api/monitors/${monitor.id}`, { method: "DELETE" });
+          await refresh();
+        } catch (err) {
+          showBanner(`Delete failed: ${err.message}`);
+        }
+      });
+
+      actions.append(checkBtn, deleteBtn);
+      row.append(info, stripes, actions);
+      return row;
+    }
+
+    function renderSummary(monitors) {
+      let up = 0, down = 0, pending = 0;
+      for (const m of monitors) {
+        if (!m.last_check) pending++;
+        else if (m.last_check.ok) up++;
+        else down++;
+      }
+      summaryEl.replaceChildren();
+      summaryEl.hidden = monitors.length === 0;
+      for (const [count, cls, label] of [[up, "up", "up"], [down, "down", "down"], [pending, "", "pending"]]) {
+        const chip = el("span", "chip");
+        chip.appendChild(el("b", cls, String(count)));
+        chip.append(` ${label}`);
+        summaryEl.appendChild(chip);
+      }
+    }
+
+    function renderAll(monitors, histories) {
+      renderSummary(monitors);
+      emptyEl.hidden = monitors.length > 0;
+      monitorsEl.replaceChildren();
+      monitors.forEach((m, i) => {
+        monitorsEl.appendChild(renderRow(m, [...histories[i]].reverse()));
+      });
+    }
+
+    async function refresh() {
+      if (document.hidden) return;  // skip polling in background tabs
+      try {
+        const monitors = await api("/api/monitors");
+        const histories = await Promise.all(
+          monitors.map((m) => api(`/api/monitors/${m.id}/checks?limit=${STRIPES}`))
+        );
+        renderAll(monitors, histories);
+        bannerEl.hidden = true;
+        updatedEl.textContent = new Date().toLocaleTimeString();
+      } catch (err) {
+        showBanner(`Cannot reach the API: ${err.message}`);
+      }
+    }
+
+    formEl.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const data = new FormData(formEl);
+      const body = {
+        name: String(data.get("name") || "").trim(),
+        url: String(data.get("url") || "").trim(),
+        interval_seconds: Number(data.get("interval_seconds")),
+      };
+      formErrorEl.hidden = true;
+      try {
+        await api("/api/monitors", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        formEl.reset();
+        await refresh();
+      } catch (err) {
+        formErrorEl.textContent = err.message;
+        formErrorEl.hidden = false;
+      }
+    });
+
+    refresh();
+    setInterval(refresh, REFRESH_MS);
+  </script>
+</body>
+</html>
