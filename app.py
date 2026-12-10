@@ -307,6 +307,19 @@ async def check_now(monitor_id: int) -> dict:
     return await check_once(app.state.http, dict(row))
 
 
+@app.post("/api/check-all")
+async def check_all() -> list[dict]:
+    """Force-check every monitor at once. Because all checks record (nearly)
+    the same timestamp, this also re-aligns the monitors' schedules: later
+    checks fall due in the same tick and keep firing together."""
+    conn = get_conn()
+    try:
+        rows = conn.execute("SELECT * FROM monitors ORDER BY id").fetchall()
+    finally:
+        conn.close()
+    return await asyncio.gather(*(check_once(app.state.http, dict(r)) for r in rows))
+
+
 @app.get("/api/monitors/{monitor_id}/checks")
 def list_checks(
     monitor_id: int, limit: int = Query(default=HISTORY_WINDOW, ge=1, le=500)

@@ -48,6 +48,27 @@
       font-size: 0.9rem;
     }
 
+    .header-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 1rem;
+    }
+
+    .check-all-btn {
+      padding: 0.5rem 1rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      font: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .check-all-btn:hover { border-color: var(--muted); }
+    .check-all-btn:disabled { opacity: 0.5; cursor: default; }
+
     .summary { display: flex; gap: 0.5rem; flex-wrap: wrap; }
 
     .chip {
@@ -203,8 +224,13 @@
 <body>
   <main class="wrap">
     <header>
-      <h1>Uptime</h1>
-      <p class="subtitle">projectFive — a self-hosted status page</p>
+      <div class="header-row">
+        <div>
+          <h1>Uptime</h1>
+          <p class="subtitle">projectFive — a self-hosted status page</p>
+        </div>
+        <button id="check-all" class="check-all-btn" type="button" hidden>Check all now</button>
+      </div>
       <div id="summary" class="summary" hidden></div>
     </header>
 
@@ -259,6 +285,7 @@
     const formEl = $("add-form");
     const formErrorEl = $("form-error");
     const updatedEl = $("updated");
+    const checkAllBtn = $("check-all");
 
     function el(tag, className, text) {
       const node = document.createElement(tag);
@@ -415,6 +442,7 @@
 
     function renderAll(monitors, histories) {
       renderSummary(monitors);
+      checkAllBtn.hidden = monitors.length === 0;
       emptyEl.hidden = monitors.length > 0;
       monitorsEl.replaceChildren();
       monitors.forEach((m, i) => {
@@ -457,6 +485,20 @@
       } catch (err) {
         formErrorEl.textContent = err.message;
         formErrorEl.hidden = false;
+      }
+    });
+
+    checkAllBtn.addEventListener("click", async () => {
+      checkAllBtn.disabled = true;
+      checkAllBtn.textContent = "Checking all…";
+      try {
+        await api("/api/check-all", { method: "POST" });
+        await refresh();
+      } catch (err) {
+        showBanner(`Check-all failed: ${err.message}`);
+      } finally {
+        checkAllBtn.disabled = false;
+        checkAllBtn.textContent = "Check all now";
       }
     });
 

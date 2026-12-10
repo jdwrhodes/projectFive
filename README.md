@@ -33,6 +33,8 @@ disk (`static/index.html`) against a local server, thanks to open CORS.
 - The backend is FastAPI + SQLite (`monitors.db`, two tables: `monitors`
   and `checks`). On startup a background `asyncio` task wakes every 5 s and
   runs any monitor whose interval has elapsed, concurrently via `httpx`.
+  The *Check all now* button force-checks every monitor at once, which also
+  re-aligns their schedules so later checks keep firing in the same tick.
 - A check is an HTTP GET (redirects followed, 10 s timeout). It counts as
   **up** for status < 400; anything else — error status, DNS failure,
   refused connection, timeout — is **down**, with the reason recorded.
@@ -42,8 +44,8 @@ disk (`static/index.html`) against a local server, thanks to open CORS.
 - The status page (`static/index.html`, inline CSS + JS) renders one row
   per monitor: name, status pill, URL, uptime / latency / last-checked
   stats, the last 100 checks as colored stripes (hover for details), plus
-  *Check now* and *Delete* buttons. It polls the API every 5 s and skips
-  polling while the tab is hidden.
+  *Check now*, *Check all now*, and *Delete* buttons. It polls the API every
+  5 s and skips polling while the tab is hidden.
 - No authentication: this is meant to run on a machine you control
   (localhost, a LAN box, or a private network), not exposed publicly as-is.
 
@@ -55,6 +57,7 @@ disk (`static/index.html`) against a local server, thanks to open CORS.
 | POST | `/api/monitors` | Add a monitor `{name, url, interval_seconds}` |
 | DELETE | `/api/monitors/{id}` | Remove a monitor and its history |
 | POST | `/api/monitors/{id}/check` | Run one check immediately |
+| POST | `/api/check-all` | Check every monitor at once (re-syncs schedules) |
 | GET | `/api/monitors/{id}/checks?limit=` | Recent checks, newest first |
 
 ## Configuration
