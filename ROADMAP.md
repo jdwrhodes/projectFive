@@ -15,8 +15,8 @@
 
 **Weak spots (the 2.0 opportunity list below grows from these)**
 
-- One failed check = DOWN. No flapping protection, no incident/downtime
-  concept, no way to see *how long* something was down
+- Incidents and active downtime are tracked, but there is no incident-history
+  or monitor-detail view and no latency trend
 - Per-check data is only reachable via hover tooltips — no detail view,
   no latency trend, no check log table
 - Monitors can't be edited; deleting loses all history; delete uses the
@@ -25,9 +25,11 @@
   tab shows a static title, so incidents aren't visible from outside the page
 - No auth or rate limiting: anyone who can reach the server can mutate
   state — or use it as a request amplifier against arbitrary URLs
-- Bare background process: dies on restart, no `/health` (the container's
-  own probes currently 404), default SQLite journaling, no backups
-- Zero automated tests
+- Supervised-service files and an installer are included, but activation
+  requires writable s6/custom-init directories; default SQLite journaling and
+  no automated backups remain
+- Tests cover core state transitions and API behavior; more scheduler and
+  concurrency coverage would help
 
 ## 2.0 plan
 
@@ -150,3 +152,6 @@ crash, and gets supervised logging for free.
 
 - v1.0 — uptime monitor: backend, status page, stripes, sync button
   (see `git log`)
+- v1.1 — flap-safe verdicts, incident tracking, `/health`, automated tests,
+  and a supervised-service installer. Service activation depends on writable
+  s6 and custom-init directories.

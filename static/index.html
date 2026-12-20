@@ -319,6 +319,14 @@
       return `${Math.round(s / 86400)} d ago`;
     }
 
+    function fmtDuration(seconds) {
+      const s = Math.max(0, Math.round(seconds));
+      if (s < 60) return `${s} s`;
+      if (s < 3600) return `${Math.round(s / 60)} min`;
+      if (s < 86400) return `${Math.round(s / 3600)} h`;
+      return `${Math.round(s / 86400)} d`;
+    }
+
     function fmtInterval(s) {
       if (s >= 60) return `${Math.round(s / 60)} min`;
       return `${s} s`;
@@ -338,19 +346,29 @@
       nameLine.appendChild(el("span", "name", monitor.name));
 
       const last = monitor.last_check;
+      const failureCount = monitor.consecutive_failures || 0;
       let pillClass = "pending";
       let pillText = "NO DATA";
       let pillTitle = "No checks yet";
-      if (last) {
-        if (last.ok) {
-          pillClass = "up";
-          pillText = `UP · ${last.status_code}`;
+      if (monitor.state === "up") {
+        pillClass = "up";
+        if (failureCount > 0) {
+          pillText = `UP · ${failureCount} fail${failureCount === 1 ? "" : "s"}`;
+          pillTitle = "Another consecutive failure will mark this monitor DOWN";
+        } else if (last) {
+          pillText = last.status_code ? `UP · ${last.status_code}` : "UP";
           pillTitle = `HTTP ${last.status_code} in ${Math.round(last.latency_ms)} ms`;
         } else {
-          pillClass = "down";
-          pillText = last.status_code ? `DOWN · ${last.status_code}` : "DOWN";
-          pillTitle = last.error || "failed";
+          pillText = "UP";
+          pillTitle = "Confirmed up";
         }
+      } else if (monitor.state === "down") {
+        pillClass = "down";
+        pillText = last && last.status_code ? `DOWN · ${last.status_code}` : "DOWN";
+        pillTitle = monitor.active_incident?.reason || last?.error || "confirmed down";
+      } else if (last) {
+        pillText = "PENDING";
+        pillTitle = "Waiting for another consecutive failure before marking DOWN";
       }
       const pill = el("span", `pill ${pillClass}`, pillText);
       pill.title = pillTitle;
@@ -369,6 +387,9 @@
       else stats.push("no checks yet");
       if (monitor.avg_latency_ms !== null) stats.push(`avg ${Math.round(monitor.avg_latency_ms)} ms`);
       if (last) stats.push(`checked ${ago(last.ts)}`);
+      if (monitor.active_incident) {
+        stats.push(`down for ${fmtDuration(Date.now() / 1000 - monitor.active_incident.started_at)}`);
+      }
       stats.push(`every ${fmtInterval(monitor.interval_seconds)}`);
       info.appendChild(el("div", "stats", stats.join(" · ")));
 
@@ -426,9 +447,9 @@
     function renderSummary(monitors) {
       let up = 0, down = 0, pending = 0;
       for (const m of monitors) {
-        if (!m.last_check) pending++;
-        else if (m.last_check.ok) up++;
-        else down++;
+        if (m.state === "up") up++;
+        else if (m.state === "down") down++;
+        else pending++;
       }
       summaryEl.replaceChildren();
       summaryEl.hidden = monitors.length === 0;

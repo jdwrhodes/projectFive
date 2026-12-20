@@ -1,0 +1,19 @@
+#!/usr/bin/with-contenv bash
+# Run projectFive under s6, restarting it after crashes or container restarts.
+set -e
+
+PROJECT_DIR="${PROJECTFIVE_DIR:-/config/.config/workspace/projectFive}"
+cd "$PROJECT_DIR"
+
+if [[ ! -x .venv/bin/python ]]; then
+    uv venv --python 3.12
+    uv pip install --python .venv/bin/python fastapi "uvicorn[standard]" httpx
+fi
+
+# Keep the database and project files owned by the project user when s6 starts
+# the service as root.
+if [[ $EUID -eq 0 ]] && command -v s6-setuidgid >/dev/null 2>&1; then
+    exec s6-setuidgid abc .venv/bin/python app.py
+else
+    exec .venv/bin/python app.py
+fi

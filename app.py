@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sqlite3
 import time
 from contextlib import asynccontextmanager
@@ -19,23 +20,30 @@ from urllib.parse import urlparse
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 log = logging.getLogger("projectFive")
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "monitors.db"
+DB_PATH = Path(os.getenv("PROJECTFIVE_DB_PATH", str(BASE_DIR / "monitors.db")))
 STATIC_DIR = BASE_DIR / "static"
+HOST = os.getenv("PROJECTFIVE_HOST", "0.0.0.0")
+PORT = int(os.getenv("PROJECTFIVE_PORT", "8000"))
 
 TICK_SECONDS = 5             # how often the scheduler looks for due monitors
 CHECK_TIMEOUT_SECONDS = 10   # per-request timeout for a check
 HISTORY_WINDOW = 100         # checks used for uptime % / avg latency
 KEEP_PER_MONITOR = 2000      # older checks are pruned beyond this
+FAILURE_THRESHOLD = 2        # consecutive failures needed to mark a monitor DOWN
 
 MIN_INTERVAL = 15
 MAX_INTERVAL = 3600
+
+STATE_UP = "up"
+STATE_DOWN = "down"
+STATE_UNKNOWN = "unknown"
 
 
 def get_conn() -> sqlite3.Connection:
@@ -45,8 +53,78 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
+def backfill_monitor_states(conn: sqlite3.Connection) -> None:
+    """Infer state for monitors from a pre-flap-safe database schema."""
+    monitors = conn.execute("SELECT id FROM monitors").fetchall()
+    for monitor in monitors:
+        checks = conn.execute(
+            """
+            SELECT id, ts, ok, status_code, error
+            FROM checks
+            WHERE monitor_id = ?
+            ORDER BY ts DESC, id DESC
+            """,
+            (monitor["id"],),
+        ).fetchall()
+        if not checks:
+            continue
+
+        latest = checks[0]
+        confirmed = None
+        if latest["ok"]:
+            state, failures = STATE_UP, 0
+        else:
+            trailing_failures = []
+            for check in checks:
+                if check["ok"]:
+                    break
+                trailing_failures.append(check)
+            failures = len(trailing_failures)
+            if failures >= FAILURE_THRESHOLD:
+                state = STATE_DOWN
+                # In newest-first order, this is the check that reached the
+                # failure threshold and confirmed the incident.
+                confirmed = trailing_failures[len(trailing_failures) - FAILURE_THRESHOLD]
+            elif len(checks) == failures:
+                state = STATE_UNKNOWN
+            else:
+                # A single failure after an earlier success has not yet
+                # confirmed a down incident.
+                state = STATE_UP
+
+        conn.execute(
+            """
+            UPDATE monitors
+            SET state = ?, consecutive_failures = ?
+            WHERE id = ?
+            """,
+            (state, failures, monitor["id"]),
+        )
+
+        if state == STATE_DOWN and confirmed is not None:
+            open_incident = conn.execute(
+                "SELECT id FROM incidents WHERE monitor_id = ? AND resolved_at IS NULL",
+                (monitor["id"],),
+            ).fetchone()
+            if open_incident is None:
+                reason = confirmed["error"] or (
+                    f"HTTP {confirmed['status_code']}"
+                    if confirmed["status_code"] is not None
+                    else "check failed"
+                )
+                conn.execute(
+                    """
+                    INSERT INTO incidents (monitor_id, started_at, resolved_at, reason)
+                    VALUES (?, ?, NULL, ?)
+                    """,
+                    (monitor["id"], confirmed["ts"], reason),
+                )
+
+
 def init_db() -> None:
     conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS monitors (
@@ -54,7 +132,9 @@ def init_db() -> None:
             name TEXT NOT NULL,
             url TEXT NOT NULL,
             interval_seconds INTEGER NOT NULL,
-            created_at REAL NOT NULL
+            created_at REAL NOT NULL,
+            state TEXT NOT NULL DEFAULT 'unknown',
+            consecutive_failures INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS checks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,10 +145,31 @@ def init_db() -> None:
             latency_ms REAL,
             error TEXT
         );
+        CREATE TABLE IF NOT EXISTS incidents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+            started_at REAL NOT NULL,
+            resolved_at REAL,
+            reason TEXT
+        );
         CREATE INDEX IF NOT EXISTS idx_checks_monitor_ts
             ON checks(monitor_id, ts DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_open_monitor
+            ON incidents(monitor_id) WHERE resolved_at IS NULL;
         """
     )
+
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(monitors)")}
+    legacy_schema = "state" not in columns or "consecutive_failures" not in columns
+    if "state" not in columns:
+        conn.execute("ALTER TABLE monitors ADD COLUMN state TEXT NOT NULL DEFAULT 'unknown'")
+    if "consecutive_failures" not in columns:
+        conn.execute(
+            "ALTER TABLE monitors ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0"
+        )
+    if legacy_schema:
+        backfill_monitor_states(conn)
+
     conn.commit()
     conn.close()
 
@@ -85,6 +186,29 @@ def row_to_check(row: sqlite3.Row) -> dict:
     }
 
 
+def row_to_incident(row: sqlite3.Row) -> dict:
+    end = row["resolved_at"] if row["resolved_at"] is not None else time.time()
+    return {
+        "id": row["id"],
+        "monitor_id": row["monitor_id"],
+        "started_at": row["started_at"],
+        "resolved_at": row["resolved_at"],
+        "reason": row["reason"],
+        "duration_seconds": round(max(0, end - row["started_at"]), 3),
+    }
+
+
+def next_verdict(state: str, consecutive_failures: int, ok: bool) -> tuple[str, int]:
+    """Apply the flap-safe state transition for one raw HTTP check."""
+    if ok:
+        return STATE_UP, 0
+
+    failures = consecutive_failures + 1
+    if state == STATE_DOWN or failures >= FAILURE_THRESHOLD:
+        return STATE_DOWN, failures
+    return state, failures
+
+
 def record_check(
     monitor_id: int,
     ts: float,
@@ -95,11 +219,54 @@ def record_check(
 ) -> dict:
     conn = get_conn()
     try:
+        # Serialize state changes so simultaneous manual and scheduled checks
+        # cannot both start or resolve the same incident.
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.execute(
             "INSERT INTO checks (monitor_id, ts, ok, status_code, latency_ms, error)"
             " VALUES (?, ?, ?, ?, ?, ?)",
             (monitor_id, ts, int(ok), status_code, latency_ms, error),
         )
+        monitor = conn.execute(
+            "SELECT * FROM monitors WHERE id = ?", (monitor_id,)
+        ).fetchone()
+        if monitor is None:
+            raise ValueError(f"monitor {monitor_id} not found")
+
+        previous_state = monitor["state"]
+        state, failures = next_verdict(
+            previous_state, monitor["consecutive_failures"], ok
+        )
+        conn.execute(
+            """
+            UPDATE monitors
+            SET state = ?, consecutive_failures = ?
+            WHERE id = ?
+            """,
+            (state, failures, monitor_id),
+        )
+
+        if previous_state != STATE_DOWN and state == STATE_DOWN:
+            reason = error or (
+                f"HTTP {status_code}" if status_code is not None else "check failed"
+            )
+            conn.execute(
+                """
+                INSERT INTO incidents (monitor_id, started_at, resolved_at, reason)
+                VALUES (?, ?, NULL, ?)
+                """,
+                (monitor_id, ts, reason),
+            )
+        elif previous_state == STATE_DOWN and state == STATE_UP:
+            conn.execute(
+                """
+                UPDATE incidents
+                SET resolved_at = ?
+                WHERE monitor_id = ? AND resolved_at IS NULL
+                """,
+                (ts, monitor_id),
+            )
+
         # Keep only the newest KEEP_PER_MONITOR checks for this monitor.
         conn.execute(
             """
@@ -113,6 +280,9 @@ def record_check(
         )
         conn.commit()
         row = conn.execute("SELECT * FROM checks WHERE id = ?", (cur.lastrowid,)).fetchone()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
     return row_to_check(row)
@@ -145,8 +315,19 @@ def monitor_out(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
         "url": row["url"],
         "interval_seconds": row["interval_seconds"],
         "created_at": row["created_at"],
+        "state": row["state"],
+        "consecutive_failures": row["consecutive_failures"],
     }
     out.update(monitor_summary(conn, row["id"]))
+    incident = conn.execute(
+        """
+        SELECT * FROM incidents
+        WHERE monitor_id = ? AND resolved_at IS NULL
+        ORDER BY started_at DESC LIMIT 1
+        """,
+        (row["id"],),
+    ).fetchone()
+    out["active_incident"] = row_to_incident(incident) if incident else None
     return out
 
 
@@ -155,7 +336,7 @@ def get_monitor(conn: sqlite3.Connection, monitor_id: int) -> sqlite3.Row | None
 
 
 async def check_once(client: httpx.AsyncClient, monitor: dict) -> dict:
-    """Run a single HTTP check for a monitor and record the result."""
+    """Run a single HTTP check and record its raw result and verdict."""
     started = time.perf_counter()
     ok, status_code, error = False, None, None
     try:
@@ -202,8 +383,10 @@ def due_monitors() -> list[dict]:
 
 async def scheduler_loop(app: FastAPI) -> None:
     client: httpx.AsyncClient = app.state.http
+    app.state.scheduler_running = True
     while True:
         try:
+            app.state.last_tick = time.time()
             due = due_monitors()
             if due:
                 await asyncio.gather(*(check_once(client, m) for m in due))
@@ -220,11 +403,14 @@ async def lifespan(app: FastAPI):
         follow_redirects=True,
         headers={"User-Agent": "projectFive-uptime/1.0"},
     )
+    app.state.last_tick = time.time()
+    app.state.scheduler_running = True
     task = asyncio.create_task(scheduler_loop(app))
     log.info("uptime scheduler started (tick=%ss)", TICK_SECONDS)
     try:
         yield
     finally:
+        app.state.scheduler_running = False
         task.cancel()
         try:
             await task
@@ -251,6 +437,22 @@ class MonitorIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     url: str = Field(min_length=1, max_length=2000)
     interval_seconds: int = Field(default=60, ge=MIN_INTERVAL, le=MAX_INTERVAL)
+
+
+@app.get("/health")
+def health() -> JSONResponse:
+    running = getattr(app.state, "scheduler_running", False)
+    last_tick = getattr(app.state, "last_tick", None)
+    age = max(0, time.time() - last_tick) if last_tick is not None else None
+    return JSONResponse(
+        status_code=200 if running else 503,
+        content={
+            "status": "ok" if running else "error",
+            "scheduler_running": running,
+            "last_tick_age_seconds": round(age, 3) if age is not None else None,
+            "failure_threshold": FAILURE_THRESHOLD,
+        },
+    )
 
 
 @app.get("/api/monitors")
@@ -286,6 +488,7 @@ def create_monitor(monitor: MonitorIn) -> dict:
 def delete_monitor(monitor_id: int) -> None:
     conn = get_conn()
     try:
+        conn.execute("DELETE FROM incidents WHERE monitor_id = ?", (monitor_id,))
         conn.execute("DELETE FROM checks WHERE monitor_id = ?", (monitor_id,))
         cur = conn.execute("DELETE FROM monitors WHERE id = ?", (monitor_id,))
         conn.commit()
@@ -332,7 +535,29 @@ def list_checks(
             "SELECT * FROM checks WHERE monitor_id = ? ORDER BY ts DESC LIMIT ?",
             (monitor_id, limit),
         ).fetchall()
-        return [row_to_check(r) for r in rows]
+        return [row_to_check(row) for row in rows]
+    finally:
+        conn.close()
+
+
+@app.get("/api/monitors/{monitor_id}/incidents")
+def list_incidents(
+    monitor_id: int, limit: int = Query(default=HISTORY_WINDOW, ge=1, le=500)
+) -> list[dict]:
+    conn = get_conn()
+    try:
+        if get_monitor(conn, monitor_id) is None:
+            raise HTTPException(status_code=404, detail="monitor not found")
+        rows = conn.execute(
+            """
+            SELECT * FROM incidents
+            WHERE monitor_id = ?
+            ORDER BY started_at DESC
+            LIMIT ?
+            """,
+            (monitor_id, limit),
+        ).fetchall()
+        return [row_to_incident(row) for row in rows]
     finally:
         conn.close()
 
@@ -345,4 +570,4 @@ def index() -> FileResponse:
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host=HOST, port=PORT)

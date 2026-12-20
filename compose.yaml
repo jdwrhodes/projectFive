@@ -1,0 +1,15 @@
+services:
+  projectfive:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      PROJECTFIVE_HOST: 0.0.0.0
+      PROJECTFIVE_PORT: "8000"
+      PROJECTFIVE_DB_PATH: /data/monitors.db
+    volumes:
+      - projectfive-data:/data
+
+volumes:
+  projectfive-data:
