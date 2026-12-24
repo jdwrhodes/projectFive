@@ -1,9 +1,10 @@
 services:
   projectfive:
-    build: .
+    image: ghcr.io/jdwrhodes/projectfive:latest
+    pull_policy: always
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "8001:8000"
     environment:
       PROJECTFIVE_HOST: 0.0.0.0
       PROJECTFIVE_PORT: "8000"
