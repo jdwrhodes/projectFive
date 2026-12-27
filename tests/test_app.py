@@ -33,6 +33,7 @@ ENV_CONFIG_VARS = (
     "PROJECTFIVE_RATE_LIMIT_REQUESTS",
     "PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS",
     "PROJECTFIVE_ALLOW_PRIVATE_URLS",
+    "PROJECTFIVE_CORS_ORIGINS",
 )
 
 
@@ -1041,6 +1042,9 @@ def test_config_defaults_without_env(reload_app_with_env):
     assert app_module.RATE_LIMIT_WINDOW_SECONDS == 60
     # SSRF guard default (roadmap 2c): private URLs are blocked.
     assert app_module.ALLOW_PRIVATE_URLS is False
+    # CORS default (roadmap 2d): only the file:// origin ("null") is allowed
+    # cross-origin; same-origin use needs no CORS headers at all.
+    assert app_module.CORS_ORIGINS == ["null"]
     # Without PROJECTFIVE_BACKUP_DIR, backups go to "backups" next to the DB.
     assert app_module.resolve_backup_dir() == app_module.DB_PATH.parent / "backups"
     # Pre-existing env config and the fixed interval bounds are unchanged.
@@ -1068,6 +1072,7 @@ def test_config_env_overrides(reload_app_with_env):
             "PROJECTFIVE_RATE_LIMIT_REQUESTS": 10,
             "PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS": 5,
             "PROJECTFIVE_ALLOW_PRIVATE_URLS": "true",
+            "PROJECTFIVE_CORS_ORIGINS": "https://example.com,http://localhost:8000",
         }
     )
     assert app_module.TICK_SECONDS == 7
@@ -1085,6 +1090,8 @@ def test_config_env_overrides(reload_app_with_env):
     assert app_module.RATE_LIMIT_REQUESTS == 10
     assert app_module.RATE_LIMIT_WINDOW_SECONDS == 5
     assert app_module.ALLOW_PRIVATE_URLS is True
+    # CORS allowlist replaces the default entirely (roadmap 2d).
+    assert app_module.CORS_ORIGINS == ["https://example.com", "http://localhost:8000"]
 
 
 @pytest.mark.parametrize(
@@ -1115,6 +1122,28 @@ def test_config_env_overrides(reload_app_with_env):
         ("PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS", "-5"),
         ("PROJECTFIVE_ALLOW_PRIVATE_URLS", "maybe"),
         ("PROJECTFIVE_ALLOW_PRIVATE_URLS", ""),
+        # CORS origins (roadmap 2d): blank values, empty entries, wildcards,
+        # non-http(s) schemes, paths/queries/fragments, userinfo, missing
+        # hostnames, malformed IPv6, and malformed ports are all refused --
+        # an entry that could never match an Origin header is a typo, not
+        # a policy.
+        ("PROJECTFIVE_CORS_ORIGINS", ""),
+        ("PROJECTFIVE_CORS_ORIGINS", "   "),
+        ("PROJECTFIVE_CORS_ORIGINS", "https://example.com,"),
+        ("PROJECTFIVE_CORS_ORIGINS", "https://a.example,,https://b.example"),
+        ("PROJECTFIVE_CORS_ORIGINS", "*"),
+        ("PROJECTFIVE_CORS_ORIGINS", "https://*.example.com"),
+        ("PROJECTFIVE_CORS_ORIGINS", "example.com"),
+        ("PROJECTFIVE_CORS_ORIGINS", "ftp://example.com"),
+        ("PROJECTFIVE_CORS_ORIGINS", "https://example.com/api"),
+        ("PROJECTFIVE_CORS_ORIGINS", "https://example.com?x=1"),
+        ("PROJECTFIVE_CORS_ORIGINS", "https://example.com#frag"),
+        ("PROJECTFIVE_CORS_ORIGINS", "https://user@example.com"),
+        ("PROJECTFIVE_CORS_ORIGINS", "https://:8000"),
+        ("PROJECTFIVE_CORS_ORIGINS", "http://:80"),
+        ("PROJECTFIVE_CORS_ORIGINS", "https://[::1"),
+        ("PROJECTFIVE_CORS_ORIGINS", "https://example.com:abc"),
+        ("PROJECTFIVE_CORS_ORIGINS", "https://example.com:"),
     ],
 )
 def test_invalid_config_fails_fast(reload_app_with_env, var, value):
@@ -1850,3 +1879,167 @@ def test_opt_out_lets_private_checks_run(reload_app_with_env, tmp_path, monkeypa
     result = asyncio.run(run_check())
     assert result["ok"] is True
     assert fetched == ["http://127.0.0.1/"]
+
+
+# --- CORS tightening (roadmap 2d) ------------------------------------------------
+
+
+def test_cors_origins_are_normalized(reload_app_with_env):
+    """Entries are canonicalized to the exact form a browser sends in an
+    Origin header: scheme and host lowercased, one trailing "/" removed,
+    default ports stripped, surrounding whitespace stripped -- so an
+    accepted entry can never silently fail to match."""
+    reload_app_with_env(
+        {
+            "PROJECTFIVE_CORS_ORIGINS":
+            " https://Example.com/ , http://LOCALHOST:8000 , null ,"
+            " https://Status.example.com:443 , http://localhost:80/ ,"
+            " https://example.com:8443 , http://[::1]:80 "
+        }
+    )
+    assert app_module.CORS_ORIGINS == [
+        "https://example.com",        # scheme/host lowercased, "/" removed
+        "http://localhost:8000",      # host lowercased, port kept
+        "null",                       # the file:// origin, verbatim
+        "https://status.example.com", # default https port stripped
+        "http://localhost",           # default http port stripped
+        "https://example.com:8443",   # non-default port preserved
+        "http://[::1]",               # IPv6 literal, default port stripped
+    ]
+
+
+def test_cors_default_allows_only_file_origin(reload_app_with_env, tmp_path, monkeypatch):
+    """Default allowlist: the literal "null" origin (the page opened from
+    file://) and no http origin. Same-origin use needs no CORS headers,
+    and any other website gets no Access-Control-Allow-Origin echo."""
+    reload_app_with_env({})
+    use_quiet_scheduler(monkeypatch, tmp_path / "cors-default.db")
+
+    with TestClient(app_module.app) as client:
+        # A cross-origin page (e.g. https://evil.example) is refused: the
+        # request itself still succeeds (CORS is browser-enforced), but no
+        # allow header is sent, so the browser blocks the response.
+        evil = client.get("/api/monitors", headers={"Origin": "https://evil.example"})
+        assert evil.status_code == 200
+        assert "access-control-allow-origin" not in evil.headers
+        assert "access-control-allow-credentials" not in evil.headers
+
+        # The file:// origin is allowed and echoed.
+        local = client.get("/api/monitors", headers={"Origin": "null"})
+        assert local.status_code == 200
+        assert local.headers["access-control-allow-origin"] == "null"
+
+        # The file:// page's real write flow preflights (JSON POST with a
+        # content-type) and is allowed by the default.
+        preflight = client.options(
+            "/api/monitors",
+            headers={
+                "Origin": "null",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers["access-control-allow-origin"] == "null"
+
+
+def test_cors_env_allowlist(reload_app_with_env, tmp_path, monkeypatch):
+    """PROJECTFIVE_CORS_ORIGINS replaces the default entirely: listed
+    origins get the echo, everything else -- including the default
+    "null" -- gets none."""
+    reload_app_with_env(
+        {"PROJECTFIVE_CORS_ORIGINS": "https://example.com,http://localhost:8000"}
+    )
+    use_quiet_scheduler(monkeypatch, tmp_path / "cors-env.db")
+
+    with TestClient(app_module.app) as client:
+        for origin in ("https://example.com", "http://localhost:8000"):
+            allowed = client.get("/api/monitors", headers={"Origin": origin})
+            assert allowed.status_code == 200
+            assert allowed.headers["access-control-allow-origin"] == origin
+        for refused in ("https://evil.example", "null"):
+            denied = client.get("/api/monitors", headers={"Origin": refused})
+            assert denied.status_code == 200
+            assert "access-control-allow-origin" not in denied.headers
+
+
+def test_cors_preflight_for_allowed_origin(reload_app_with_env, tmp_path, monkeypatch):
+    """A preflight from an allowlisted origin succeeds and echoes the
+    origin, the method set the API uses, and the request headers the
+    client sends (Authorization for auth, Content-Type for JSON bodies)."""
+    reload_app_with_env({"PROJECTFIVE_CORS_ORIGINS": "https://example.com"})
+    use_quiet_scheduler(monkeypatch, tmp_path / "cors-preflight.db")
+
+    with TestClient(app_module.app) as client:
+        response = client.options(
+            "/api/monitors",
+            headers={
+                "Origin": "https://example.com",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization, content-type",
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == "https://example.com"
+        allowed_methods = {
+            method.strip()
+            for method in response.headers["access-control-allow-methods"].split(",")
+        }
+        assert {"GET", "POST", "DELETE", "HEAD", "OPTIONS"} <= allowed_methods
+        allowed_headers = response.headers["access-control-allow-headers"].lower()
+        assert "authorization" in allowed_headers
+        assert "content-type" in allowed_headers
+
+
+def test_cors_preflight_refuses_unlisted(reload_app_with_env, tmp_path, monkeypatch):
+    """Preflights are refused with 400 (and no origin echo) when the origin
+    is not allowlisted, the method is one the API never uses, or the client
+    asks for a header outside the allowlist."""
+    reload_app_with_env({"PROJECTFIVE_CORS_ORIGINS": "https://example.com"})
+    use_quiet_scheduler(monkeypatch, tmp_path / "cors-preflight-deny.db")
+
+    def preflight(client, origin, method, request_headers=None):
+        headers = {
+            "Origin": origin,
+            "Access-Control-Request-Method": method,
+        }
+        if request_headers is not None:
+            headers["Access-Control-Request-Headers"] = request_headers
+        return client.options("/api/monitors", headers=headers)
+
+    with TestClient(app_module.app) as client:
+        # Unlisted origin.
+        response = preflight(client, "https://evil.example", "POST")
+        assert response.status_code == 400
+        assert "access-control-allow-origin" not in response.headers
+        # Listed origin, but a method the API never uses (no PUT/PATCH).
+        assert preflight(client, "https://example.com", "PUT").status_code == 400
+        # Listed origin and method, but a header outside the allowlist.
+        assert (
+            preflight(
+                client, "https://example.com", "POST", request_headers="x-custom"
+            ).status_code
+            == 400
+        )
+
+
+def test_cors_requests_without_origin_are_unaffected(
+    reload_app_with_env, tmp_path, monkeypatch
+):
+    """Requests without an Origin header -- curl, health probes, and the
+    normal same-origin page (the app serving itself, including behind a
+    path-prefix proxy like code-server) never see CORS headers: CORS only
+    matters cross-origin."""
+    reload_app_with_env({})
+    use_quiet_scheduler(monkeypatch, tmp_path / "cors-no-origin.db")
+
+    with TestClient(app_module.app) as client:
+        response = client.get("/api/monitors")
+        assert response.status_code == 200
+        # No allow header (the middleware's Vary: Origin hint is sent for
+        # every response, allowed or not, and changes nothing for
+        # same-origin or non-browser callers).
+        assert "access-control-allow-origin" not in response.headers
+        assert "access-control-allow-credentials" not in response.headers
+        assert client.get("/health").status_code == 200
+        assert client.get("/").status_code == 200

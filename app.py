@@ -108,6 +108,107 @@ def _env_bool(name: str, default: bool) -> bool:
     )
 
 
+def _normalize_origin(name: str, entry: str) -> str:
+    """Validate one comma-separated entry of a PROJECTFIVE_*_ORIGINS list.
+
+    A valid entry is the literal ``null`` -- the origin browsers report for
+    documents with no origin, such as pages opened from ``file://`` -- or an
+    absolute http(s) origin: scheme, host, optional port, and nothing else
+    (no path, query, fragment, or userinfo; a single trailing "/" is
+    accepted and normalized away). Entries are canonicalized to the exact
+    form a browser sends in an ``Origin`` header -- scheme and host
+    lowercased, default ports (80/443) stripped -- so an accepted entry can
+    never silently fail to match. Anything else raises ValueError: an entry
+    that could never match an Origin header is a typo, not a policy.
+    """
+    value = entry.strip()
+    if not value:
+        raise ValueError(f"{name} contains an empty origin entry (stray comma?)")
+    if any(ch.isspace() for ch in value):
+        raise ValueError(
+            f"{name} entry {entry.strip()!r} contains whitespace; an Origin "
+            "header never does"
+        )
+    if value == "null":
+        return value
+    if "*" in value:
+        raise ValueError(
+            f"{name} entry {value!r} uses a wildcard; the allowlist must be "
+            "explicit -- list each origin separately"
+        )
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        # urlparse itself rejects malformed IPv6 literals ("[::1" and
+        # friends); name the variable like every other failure here.
+        raise ValueError(
+            f"{name} entry {value!r} is not a parseable URL"
+        ) from None
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(
+            f"{name} entry {value!r} is not an origin: expected "
+            "http(s)://host[:port] or the literal null"
+        )
+    if not parsed.netloc or "@" in parsed.netloc:
+        raise ValueError(
+            f"{name} entry {value!r} is not an origin: expected "
+            "http(s)://host[:port] (no userinfo)"
+        )
+    # A non-empty netloc is not enough: "https://:8000" has a netloc but no
+    # hostname, and such an entry could never match an Origin header.
+    host = parsed.hostname  # lowercased; IPv6 literals come back bracket-less
+    if not host:
+        raise ValueError(
+            f"{name} entry {value!r} is not an origin: missing hostname"
+        )
+    if parsed.netloc.endswith(":"):
+        raise ValueError(f"{name} entry {value!r} has an empty port")
+    if parsed.query or parsed.fragment:
+        raise ValueError(
+            f"{name} entry {value!r} is not an origin: no query or fragment"
+        )
+    path = parsed.path
+    if path == "/":
+        path = ""
+    if path:
+        raise ValueError(
+            f"{name} entry {value!r} is not an origin: no path (paths like "
+            f"{path!r} belong to a URL, not an Origin header)"
+        )
+    try:
+        port = parsed.port  # raises ValueError on a malformed port
+    except ValueError:
+        raise ValueError(
+            f"{name} entry {value!r} has an invalid port"
+        ) from None
+    # Browsers serialize an Origin without a default port, so strip 80/443
+    # to keep the canonical form matchable; non-default ports are kept.
+    if (parsed.scheme, port) in (("http", 80), ("https", 443)):
+        port = None
+    # parsed.hostname drops the IPv6 brackets; put them back.
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return f"{parsed.scheme}://{netloc}"
+
+
+def _env_origins(name: str, default: tuple[str, ...]) -> list[str]:
+    """Read a comma-separated origin allowlist from the environment.
+
+    An unset variable falls back to *default*. A present value is split on
+    commas and every entry is validated by _normalize_origin(); a blank
+    value or a single bad entry raises ValueError at import time, matching
+    the fail-fast contract of _env_int().
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return list(default)
+    value = raw.strip()
+    if not value:
+        raise ValueError(f"{name} must not be blank")
+    return [_normalize_origin(name, entry) for entry in value.split(",")]
+
+
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.getenv("PROJECTFIVE_DB_PATH", str(BASE_DIR / "monitors.db")))
 STATIC_DIR = BASE_DIR / "static"
@@ -164,6 +265,18 @@ if VIEWER_TOKEN is not None and ADMIN_TOKEN is None:
         "token on its own would leave every write open, so the combination "
         "is refused instead of running with writes unauthenticated"
     )
+
+# CORS (roadmap 2d): the status page is served by this app itself, so the
+# normal use is same-origin and needs no CORS headers at all -- including
+# behind a path-prefix proxy (e.g. code-server's /proxy/8000/), which keeps
+# the page and the API on one origin. The only documented cross-origin
+# caller is the page opened directly from disk (file://), whose Origin
+# header is the literal "null"; the default allowlist covers exactly that
+# and nothing else. PROJECTFIVE_CORS_ORIGINS replaces the default with an
+# explicit comma-separated list (include "null" to keep file:// support).
+# Note: "null" is also what sandboxed iframes report, so drop it from the
+# list when exposing the API beyond trusted local use.
+CORS_ORIGINS: list[str] = _env_origins("PROJECTFIVE_CORS_ORIGINS", ("null",))
 
 # Fixed by design (roadmap 1c keeps the interval bounds out of env config).
 MIN_INTERVAL = 15
@@ -989,13 +1102,22 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="projectFive", lifespan=lifespan)
 
-# Allow the status page to talk to the API when it is opened directly as a
-# file (file:// origin) instead of being served by this server.
+# CORS (roadmap 2d): an explicit, env-configurable origin allowlist replaces
+# the old wildcard (allow_origins/methods/headers = ["*"]). Same-origin use
+# -- the app serving the status page itself, including behind a path-prefix
+# proxy like code-server -- is unaffected: CORS only matters cross-origin,
+# and same-origin requests need no CORS headers. The default allowlist
+# covers the one documented cross-origin caller: the page opened directly
+# from disk (file://), whose Origin is the literal "null". Methods and
+# headers are restricted to what the API actually uses; credentials stay
+# off (no cookie auth exists, and credentials must never be combined with
+# a wildcard). See CORS_ORIGINS above and README -> Configuration/CORS.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_methods=["GET", "POST", "DELETE", "HEAD", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+    allow_credentials=False,
 )
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

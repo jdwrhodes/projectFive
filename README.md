@@ -39,6 +39,13 @@ Continues the app series started in
   before every check and every redirect hop. `PROJECTFIVE_ALLOW_PRIVATE_URLS`
   (default false) disables the guard for trusted LAN monitoring; see
   Configuration → SSRF guard.
+- Tightened CORS (roadmap 2d): the wildcard origin/method/header allowlist
+  is replaced by `PROJECTFIVE_CORS_ORIGINS` — a comma-separated origin
+  allowlist defaulting to `null`, the origin `file://` pages report — with
+  methods and headers restricted to what the API actually uses. Same-origin
+  use (the app serving the page, including behind a path-prefix proxy like
+  code-server) needs no CORS at all and is unaffected; see Configuration →
+  CORS.
 
 ## Setup
 
@@ -57,7 +64,8 @@ uv pip install --python .venv/bin/python fastapi "uvicorn[standard]" httpx
 
 Then open <http://127.0.0.1:8000>, add a monitor, and watch the first
 checks land within a few seconds. The page also works opened directly from
-disk (`static/index.html`) against a local server, thanks to open CORS.
+disk (`static/index.html`) against a local server: the default CORS
+allowlist covers the `file://` origin (see *Configuration → CORS*).
 
 ## Test
 
@@ -174,6 +182,7 @@ same way).
 | `PROJECTFIVE_RATE_LIMIT_REQUESTS` | `30` | integer ≥ 1 | Mutating API requests allowed per client IP per window (see *Rate limiting* below) |
 | `PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS` | `60` | integer ≥ 1 | Length of the sliding window the mutating-request limit applies to |
 | `PROJECTFIVE_ALLOW_PRIVATE_URLS` | `false` | boolean (`1/0`, `true/false`, `yes/no`, `on/off`) | Disables the SSRF guard, allowing monitors pointed at private/loopback/link-local addresses (see *SSRF guard* below) |
+| `PROJECTFIVE_CORS_ORIGINS` | `null` | comma-separated origins | Cross-origin allowlist for the API: `http(s)://host[:port]` origins, plus the literal `null` for `file://` pages (see *CORS* below) |
 
 Monitor intervals stay 15 s – 1 h (`MIN_INTERVAL` / `MAX_INTERVAL` in
 `app.py`), chosen per monitor in the UI; those bounds are fixed by design.
@@ -255,6 +264,40 @@ a private one. Closing that gap completely would mean pinning the validated
 IP into the connection (custom transport with Host/SNI handling), which is
 out of scope; check-time validation shrinks the exposure window to that
 race.
+
+### CORS
+
+The status page is served by the app itself, so the normal use is
+same-origin and needs no CORS headers at all — that includes the
+path-prefix proxy case (e.g. code-server's `/proxy/8000/`), which keeps the
+page and the API on one origin. The one documented cross-origin caller is
+the page opened directly from disk (`static/index.html`), whose `Origin`
+header is the literal `null`.
+
+`PROJECTFIVE_CORS_ORIGINS` (default `null`) is the allowlist: a
+comma-separated list of origins. A request from a listed origin gets an
+`Access-Control-Allow-Origin` echo; any other origin gets none, so browsers
+block cross-origin pages (like a random website) from reading API
+responses. Setting the variable *replaces* the default — include `null` in
+the list to keep `file://` support. Note that `null` is also what sandboxed
+iframes report, so drop it when exposing the API beyond trusted local use.
+
+Entries must be `http(s)://host[:port]` or the literal `null` — scheme and
+host are normalized to the lowercase form browsers send, default ports are
+stripped (`https://example.com:443` becomes `https://example.com`), and a
+single trailing `/` is accepted. Anything that could never match an
+`Origin` header — a missing hostname (`https://:8000`), a path or query
+(`https://example.com/api`), a non-http(s) scheme, a wildcard (`*`), an
+empty entry (stray comma), or a blank value — fails fast at startup, like
+the other env settings.
+
+The rest of the policy is fixed to what the API actually uses: methods
+`GET`, `POST`, `DELETE`, `HEAD`, `OPTIONS`; request headers
+`Authorization` (auth tokens) and `Content-Type` (JSON bodies). Headers
+the CORS spec safelists (`Accept`, `Accept-Language`, `Content-Language`,
+`Content-Type`) remain allowed regardless. Credentials
+(`Access-Control-Allow-Credentials`) stay off: the app has no cookie auth,
+and credentials must never be combined with a wildcard.
 
 ### Durability
 
