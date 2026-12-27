@@ -27,6 +27,8 @@ ENV_CONFIG_VARS = (
     "PROJECTFIVE_BACKUP_DIR",
     "PROJECTFIVE_BACKUP_INTERVAL_SECONDS",
     "PROJECTFIVE_BACKUP_KEEP",
+    "PROJECTFIVE_ADMIN_TOKEN",
+    "PROJECTFIVE_VIEWER_TOKEN",
 )
 
 
@@ -1091,3 +1093,182 @@ def test_retention_override_prunes_history(reload_app_with_env, tmp_path, monkey
     # low override must actually prune, keeping only the newest ones.
     assert len(ids) <= 2
     assert ids[-1] == 4
+
+
+# --- Token auth (roadmap 2a) -------------------------------------------------
+
+TEST_ADMIN_TOKEN = "test-admin-token"
+TEST_VIEWER_TOKEN = "test-viewer-token"
+MONITOR_PAYLOAD = {
+    "name": "example",
+    "url": "https://example.com",
+    "interval_seconds": 60,
+}
+
+
+def bearer(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def quiet_scheduler(app):
+    """Stand-in for the real scheduler loop in API tests: the health fields
+    stay set, but no due-monitor check ever fires (and touches the network)."""
+    app.state.scheduler_running = True
+    app.state.last_tick = time.time()
+    await asyncio.sleep(3600)
+
+
+def use_quiet_scheduler(monkeypatch, db_path):
+    """Point the app at a fresh test database and swap in the quiet
+    scheduler loop. Call after reload_app_with_env so the patched module is
+    the reloaded one."""
+    monkeypatch.setattr(app_module, "scheduler_loop", quiet_scheduler)
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+
+
+def stub_check_once(monkeypatch):
+    """Replace check_once so the force-check endpoints record a successful
+    check without any network traffic."""
+
+    async def fake_check_once(client, monitor):
+        return app_module.record_check(monitor["id"], time.time(), True, 200, 5.0, None)
+
+    monkeypatch.setattr(app_module, "check_once", fake_check_once)
+
+
+def test_auth_disabled_by_default(reload_app_with_env, tmp_path, monkeypatch):
+    """Auth is opt-in: with neither token set the API is open exactly as
+    before auth existed, and a blank token value counts as unset."""
+    reload_app_with_env({})
+    assert app_module.ADMIN_TOKEN is None
+    assert app_module.VIEWER_TOKEN is None
+    # Blank/whitespace values are treated as "not configured".
+    reload_app_with_env(
+        {"PROJECTFIVE_ADMIN_TOKEN": "   ", "PROJECTFIVE_VIEWER_TOKEN": ""}
+    )
+    assert app_module.ADMIN_TOKEN is None
+    assert app_module.VIEWER_TOKEN is None
+
+    use_quiet_scheduler(monkeypatch, tmp_path / "auth-default.db")
+    with TestClient(app_module.app) as client:
+        assert client.get("/api/monitors").status_code == 200
+        created = client.post("/api/monitors", json=MONITOR_PAYLOAD)
+        assert created.status_code == 201
+        monitor_id = created.json()["id"]
+        assert client.delete(f"/api/monitors/{monitor_id}").status_code == 204
+        assert client.get("/health").status_code == 200
+
+
+def test_admin_token_gates_api(reload_app_with_env, tmp_path, monkeypatch):
+    """With PROJECTFIVE_ADMIN_TOKEN set, every /api/* route demands a valid
+    bearer token; health probes and the static shell stay open."""
+    reload_app_with_env({"PROJECTFIVE_ADMIN_TOKEN": TEST_ADMIN_TOKEN})
+    use_quiet_scheduler(monkeypatch, tmp_path / "auth-admin.db")
+    stub_check_once(monkeypatch)
+
+    with TestClient(app_module.app) as client:
+        # Unauthenticated: every API route refuses, reads and writes alike.
+        assert client.get("/api/monitors").status_code == 401
+        assert client.post("/api/monitors", json=MONITOR_PAYLOAD).status_code == 401
+        assert client.post("/api/check-all").status_code == 401
+        assert client.delete("/api/monitors/1").status_code == 401
+        # Right scheme but wrong token -- and a header without the Bearer
+        # scheme -- are both 401, never a pass.
+        assert client.get("/api/monitors", headers=bearer("wrong-token")).status_code == 401
+        assert (
+            client.get(
+                "/api/monitors", headers={"Authorization": TEST_ADMIN_TOKEN}
+            ).status_code
+            == 401
+        )
+
+        # The admin token works for everything.
+        admin = bearer(TEST_ADMIN_TOKEN)
+        assert client.get("/api/monitors", headers=admin).status_code == 200
+        created = client.post("/api/monitors", json=MONITOR_PAYLOAD, headers=admin)
+        assert created.status_code == 201
+        monitor_id = created.json()["id"]
+        assert (
+            client.post(f"/api/monitors/{monitor_id}/check", headers=admin).status_code
+            == 201
+        )
+        assert client.post("/api/check-all", headers=admin).status_code == 200
+        assert (
+            client.delete(f"/api/monitors/{monitor_id}", headers=admin).status_code
+            == 204
+        )
+
+        # Health probes and the page shell are not gated.
+        assert client.get("/health").status_code == 200
+        assert client.get("/").status_code == 200
+        assert client.get("/static/index.html").status_code == 200
+
+
+def test_viewer_token_is_read_only(reload_app_with_env, tmp_path, monkeypatch):
+    """The viewer token reads but never writes: mutations answer 403
+    (authenticated, insufficient privilege) while the admin token still
+    does everything."""
+    reload_app_with_env(
+        {
+            "PROJECTFIVE_ADMIN_TOKEN": TEST_ADMIN_TOKEN,
+            "PROJECTFIVE_VIEWER_TOKEN": TEST_VIEWER_TOKEN,
+        }
+    )
+    use_quiet_scheduler(monkeypatch, tmp_path / "auth-viewer.db")
+
+    admin = bearer(TEST_ADMIN_TOKEN)
+    viewer = bearer(TEST_VIEWER_TOKEN)
+    with TestClient(app_module.app) as client:
+        # The viewer token does not make the API anonymous: without any
+        # token, reads are still 401.
+        assert client.get("/api/monitors").status_code == 401
+
+        created = client.post("/api/monitors", json=MONITOR_PAYLOAD, headers=admin)
+        assert created.status_code == 201
+        monitor_id = created.json()["id"]
+        app_module.record_check(monitor_id, 100, True, 200, 5.0, None)
+
+        # Reads: monitors, checks, incidents.
+        assert client.get("/api/monitors", headers=viewer).status_code == 200
+        assert (
+            client.get(f"/api/monitors/{monitor_id}/checks", headers=viewer).status_code
+            == 200
+        )
+        assert (
+            client.get(f"/api/monitors/{monitor_id}/incidents", headers=viewer).status_code
+            == 200
+        )
+
+        # Mutations: refused with 403 (the dependency answers before any
+        # handler runs), and nothing changed.
+        assert (
+            client.post("/api/monitors", json=MONITOR_PAYLOAD, headers=viewer).status_code
+            == 403
+        )
+        assert (
+            client.delete(f"/api/monitors/{monitor_id}", headers=viewer).status_code
+            == 403
+        )
+        assert (
+            client.post(f"/api/monitors/{monitor_id}/check", headers=viewer).status_code
+            == 403
+        )
+        assert client.post("/api/check-all", headers=viewer).status_code == 403
+        assert client.get("/api/monitors", headers=admin).json()[0]["id"] == monitor_id
+
+        # The admin token still works for everything.
+        assert client.get("/api/monitors", headers=admin).status_code == 200
+        assert (
+            client.delete(f"/api/monitors/{monitor_id}", headers=admin).status_code
+            == 204
+        )
+
+
+def test_viewer_token_without_admin_fails_fast(reload_app_with_env):
+    """A viewer token alone is a misconfiguration -- it would leave every
+    write open -- so the app refuses to import with one."""
+    with pytest.raises(
+        ValueError,
+        match="PROJECTFIVE_VIEWER_TOKEN requires PROJECTFIVE_ADMIN_TOKEN",
+    ):
+        reload_app_with_env({"PROJECTFIVE_VIEWER_TOKEN": TEST_VIEWER_TOKEN})

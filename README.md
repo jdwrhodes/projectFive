@@ -23,6 +23,10 @@ Continues the app series started in
   threshold, stats window, retained history, and a reserved degraded-latency
   threshold) configurable via `PROJECTFIVE_*` environment variables, with
   fail-fast validation; see Configuration.
+- Added optional token auth (roadmap 2a): `PROJECTFIVE_ADMIN_TOKEN` gates
+  every `/api/*` route behind a bearer token, and `PROJECTFIVE_VIEWER_TOKEN`
+  adds a read-only token on top. Off by default; see Configuration →
+  Authentication.
 
 ## Setup
 
@@ -74,8 +78,10 @@ uv pip install --python .venv/bin/python pytest
   *Check now*, *Check all now*, and *Delete* buttons. It polls the API every
   5 s and skips polling while the tab is hidden.
 - `GET /health` reports whether the scheduler is running and its last tick age.
-- No authentication: this is meant to run on a machine you control
-  (localhost, a LAN box, or a private network), not exposed publicly as-is.
+- Authentication is **off by default**: this is meant to run on a machine you
+  control (localhost, a LAN box, or a private network), not exposed publicly
+  as-is. Setting `PROJECTFIVE_ADMIN_TOKEN` switches on opt-in token auth for
+  the API — see *Configuration → Authentication*.
 
 ## API
 
@@ -89,6 +95,10 @@ uv pip install --python .venv/bin/python pytest
 | POST | `/api/check-all` | Check every monitor at once (re-syncs schedules) |
 | GET | `/api/monitors/{id}/checks?limit=` | Recent checks, newest first |
 | GET | `/api/monitors/{id}/incidents?limit=` | Incident history, newest first |
+
+When auth is enabled (see *Configuration → Authentication*), every `/api/*`
+route requires an `Authorization: Bearer <token>` header; `GET /health` and
+the status page itself stay unauthenticated.
 
 ## Supervised service
 
@@ -146,9 +156,33 @@ same way).
 | `PROJECTFIVE_BACKUP_DIR` | `backups/` next to the database file | path | Where periodic database backups are written |
 | `PROJECTFIVE_BACKUP_INTERVAL_SECONDS` | `3600` | integer ≥ 1 | How often a database backup runs |
 | `PROJECTFIVE_BACKUP_KEEP` | `7` | integer ≥ 1 | Number of newest backups kept (older ones are pruned) |
+| `PROJECTFIVE_ADMIN_TOKEN` | *(unset — auth off)* | token string | Enables API authentication; when set, every `/api/*` route requires it as a bearer token (see *Authentication* below) |
+| `PROJECTFIVE_VIEWER_TOKEN` | *(unset)* | token string | Read-only API token (GET `/api/*` only); only valid together with `PROJECTFIVE_ADMIN_TOKEN` |
 
 Monitor intervals stay 15 s – 1 h (`MIN_INTERVAL` / `MAX_INTERVAL` in
 `app.py`), chosen per monitor in the UI; those bounds are fixed by design.
+
+### Authentication
+
+Auth is opt-in: with no `PROJECTFIVE_ADMIN_TOKEN` configured the API is
+completely open, exactly as before. Setting it switches on token auth for
+every `/api/*` route via an `Authorization: Bearer <token>` header:
+
+- The **admin token** (`PROJECTFIVE_ADMIN_TOKEN`) may do everything: reads
+  and mutations (create/delete monitors, run a check, check all).
+- The **viewer token** (`PROJECTFIVE_VIEWER_TOKEN`) is read-only: GET
+  `/api/*` works, mutations are refused. It is only valid together with the
+  admin token — setting it without one fails fast at startup with a clear
+  error, because a viewer alone would leave writes open.
+- A missing, malformed, or wrong token gets **401**. A valid viewer token on
+  a mutating endpoint gets **403** — authenticated, but insufficient
+  privilege. Tokens are compared in constant time (`hmac.compare_digest`).
+- `GET /health` and the static status page (`/`, `/static/*`) stay
+  unauthenticated: health probes and the page shell keep working; the API
+  calls the page makes are what get gated.
+
+Blank or whitespace-only values count as unset, so clearing a token variable
+disables auth the same way unsetting it does.
 
 ### Durability
 

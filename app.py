@@ -9,6 +9,7 @@ history of recent checks.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 import sqlite3
@@ -20,7 +21,7 @@ from typing import NamedTuple
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -68,6 +69,20 @@ def _env_dir(name: str) -> Path | None:
     return Path(value)
 
 
+def _env_token(name: str) -> str | None:
+    """Read an optional auth token from the environment.
+
+    Auth is opt-in: an unset variable returns None (auth off). A blank or
+    whitespace-only value is deliberately treated the same way rather than
+    failing -- only the viewer-without-admin combination is a hard
+    misconfiguration (validated where ADMIN_TOKEN/VIEWER_TOKEN are read).
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    return raw.strip() or None
+
+
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.getenv("PROJECTFIVE_DB_PATH", str(BASE_DIR / "monitors.db")))
 STATIC_DIR = BASE_DIR / "static"
@@ -93,6 +108,19 @@ DEGRADED_LATENCY_MS = _env_int("PROJECTFIVE_DEGRADED_LATENCY_MS", 2000, minimum=
 BACKUP_DIR = _env_dir("PROJECTFIVE_BACKUP_DIR")
 BACKUP_INTERVAL_SECONDS = _env_int("PROJECTFIVE_BACKUP_INTERVAL_SECONDS", 3600, minimum=1)
 BACKUP_KEEP = _env_int("PROJECTFIVE_BACKUP_KEEP", 7, minimum=1)
+
+# Optional token auth (roadmap 2a): off unless PROJECTFIVE_ADMIN_TOKEN is
+# configured. PROJECTFIVE_VIEWER_TOKEN adds a read-only token on top of the
+# admin token; it is only valid together with one, because a viewer token
+# on its own would leave every write open -- that combination fails fast.
+ADMIN_TOKEN = _env_token("PROJECTFIVE_ADMIN_TOKEN")
+VIEWER_TOKEN = _env_token("PROJECTFIVE_VIEWER_TOKEN")
+if VIEWER_TOKEN is not None and ADMIN_TOKEN is None:
+    raise ValueError(
+        "PROJECTFIVE_VIEWER_TOKEN requires PROJECTFIVE_ADMIN_TOKEN: a viewer "
+        "token on its own would leave every write open, so the combination "
+        "is refused instead of running with writes unauthenticated"
+    )
 
 # Fixed by design (roadmap 1c keeps the interval bounds out of env config).
 MIN_INTERVAL = 15
@@ -735,6 +763,50 @@ app.add_middleware(
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
+def require_api_auth(request: Request) -> None:
+    """Gate every /api/* route (wired once via the api router's dependencies).
+
+    With no PROJECTFIVE_ADMIN_TOKEN configured this is a no-op and the API
+    stays open, exactly as before auth existed. Otherwise every request must
+    present ``Authorization: Bearer <token>``:
+
+    - the admin token may do anything (reads and mutations);
+    - the viewer token may only read (GET/HEAD): a mutating method with a
+      valid viewer token gets 403 -- authenticated, but insufficient
+      privilege;
+    - a missing, malformed, or wrong token gets 401.
+
+    Tokens are compared with hmac.compare_digest (constant time) on UTF-8
+    bytes -- never with ``==`` -- so comparison timing does not leak the
+    token and non-ASCII tokens cannot raise.
+    """
+    if ADMIN_TOKEN is None:
+        return
+    scheme, _, presented = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer":
+        raise HTTPException(status_code=401, detail="missing bearer token")
+    token = presented.strip().encode("utf-8")
+    if not token:
+        raise HTTPException(status_code=401, detail="missing bearer token")
+    if hmac.compare_digest(token, ADMIN_TOKEN.encode("utf-8")):
+        return
+    if VIEWER_TOKEN is not None and hmac.compare_digest(
+        token, VIEWER_TOKEN.encode("utf-8")
+    ):
+        if request.method in ("GET", "HEAD"):
+            return
+        raise HTTPException(status_code=403, detail="viewer token is read-only")
+    raise HTTPException(status_code=401, detail="invalid token")
+
+
+# Every /api/* route lives on this router, so the auth dependency is declared
+# in exactly one place (roadmap 2a) and no endpoint decorator repeats it.
+# /health, /, and /static stay on the app itself and are never gated: health
+# probes and the page shell must work; only the API calls from the page are
+# authenticated.
+api = APIRouter(prefix="/api", dependencies=[Depends(require_api_auth)])
+
+
 class MonitorIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     url: str = Field(min_length=1, max_length=2000)
@@ -757,7 +829,7 @@ def health() -> JSONResponse:
     )
 
 
-@app.get("/api/monitors")
+@api.get("/monitors")
 def list_monitors() -> list[dict]:
     conn = get_conn()
     try:
@@ -767,7 +839,7 @@ def list_monitors() -> list[dict]:
         conn.close()
 
 
-@app.post("/api/monitors", status_code=201)
+@api.post("/monitors", status_code=201)
 def create_monitor(monitor: MonitorIn) -> dict:
     url = monitor.url.strip()
     parsed = urlparse(url)
@@ -786,7 +858,7 @@ def create_monitor(monitor: MonitorIn) -> dict:
         conn.close()
 
 
-@app.delete("/api/monitors/{monitor_id}", status_code=204)
+@api.delete("/monitors/{monitor_id}", status_code=204)
 def delete_monitor(monitor_id: int) -> None:
     conn = get_conn()
     try:
@@ -800,7 +872,7 @@ def delete_monitor(monitor_id: int) -> None:
         raise HTTPException(status_code=404, detail="monitor not found")
 
 
-@app.post("/api/monitors/{monitor_id}/check", status_code=201)
+@api.post("/monitors/{monitor_id}/check", status_code=201)
 async def check_now(monitor_id: int) -> dict:
     conn = get_conn()
     try:
@@ -812,7 +884,7 @@ async def check_now(monitor_id: int) -> dict:
     return await check_once(app.state.http, dict(row))
 
 
-@app.post("/api/check-all")
+@api.post("/check-all")
 async def check_all() -> list[dict]:
     """Force-check every monitor at once. Because all checks record (nearly)
     the same timestamp, this also re-aligns the monitors' schedules: later
@@ -825,7 +897,7 @@ async def check_all() -> list[dict]:
     return await asyncio.gather(*(check_once(app.state.http, dict(r)) for r in rows))
 
 
-@app.get("/api/monitors/{monitor_id}/checks")
+@api.get("/monitors/{monitor_id}/checks")
 def list_checks(
     monitor_id: int, limit: int = Query(default=HISTORY_WINDOW, ge=1, le=500)
 ) -> list[dict]:
@@ -842,7 +914,7 @@ def list_checks(
         conn.close()
 
 
-@app.get("/api/monitors/{monitor_id}/incidents")
+@api.get("/monitors/{monitor_id}/incidents")
 def list_incidents(
     monitor_id: int, limit: int = Query(default=HISTORY_WINDOW, ge=1, le=500)
 ) -> list[dict]:
@@ -862,6 +934,11 @@ def list_incidents(
         return [row_to_incident(row) for row in rows]
     finally:
         conn.close()
+
+
+# Attach the gated /api/* routes to the app (the router must be fully
+# populated by the decorators above first).
+app.include_router(api)
 
 
 @app.get("/")
