@@ -4,6 +4,7 @@ import os
 import sqlite3
 import threading
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -23,6 +24,9 @@ ENV_CONFIG_VARS = (
     "PROJECTFIVE_STATS_WINDOW",
     "PROJECTFIVE_RETENTION_CHECKS",
     "PROJECTFIVE_DEGRADED_LATENCY_MS",
+    "PROJECTFIVE_BACKUP_DIR",
+    "PROJECTFIVE_BACKUP_INTERVAL_SECONDS",
+    "PROJECTFIVE_BACKUP_KEEP",
 )
 
 
@@ -101,6 +105,25 @@ def migration_rows(db_path):
     ).fetchall()
     conn.close()
     return rows
+
+
+def table_dump(db_path):
+    """Full contents of every table, as {table: [row-tuples]}, for
+    comparing a database against its backup."""
+    conn = sqlite3.connect(db_path)
+    try:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+            )
+        ]
+        return {
+            table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+            for table in tables
+        }
+    finally:
+        conn.close()
 
 
 def make_legacy_db(db_path):
@@ -597,6 +620,272 @@ def test_concurrent_init_db_calls_serialize(tmp_path, monkeypatch):
     recorded = [(r["version"], r["name"]) for r in migration_rows(db_path)]
     assert recorded == [(m.version, m.name) for m in app_module.MIGRATIONS]
 
+    # The four-way race on the delete->WAL switch must also have ended in
+    # WAL mode: init_db() only proceeds past the pragma when it reports
+    # "wal", so a caller that silently lost the race would have failed
+    # here (or earlier) instead of leaving the database in delete mode.
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    finally:
+        conn.close()
+
+
+def test_init_db_enables_wal(tmp_path, monkeypatch):
+    db_path = tmp_path / "wal.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+
+    app_module.init_db()
+
+    # WAL is a persistent property of the database file: even a fresh,
+    # app-independent connection sees it.
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    finally:
+        conn.close()
+
+
+def test_backup_writes_valid_copy(tmp_path, monkeypatch):
+    db_path = tmp_path / "backup-source.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    app_module.init_db()
+    monitor_id = create_monitor(db_path)
+    app_module.record_check(monitor_id, 1, True, 200, 5.0, None)
+    app_module.record_check(monitor_id, 2, False, 500, 7.0, "HTTP 500")
+
+    # The backup directory does not exist yet and must be created.
+    backup_dir = tmp_path / "backups"
+    path = app_module.backup_database(
+        db_path, backup_dir, keep=7, timestamp="20260102-030405"
+    )
+
+    assert path == backup_dir / "monitors-20260102-030405.db"
+    assert path.exists()
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        monitor = conn.execute(
+            "SELECT * FROM monitors WHERE id = ?", (monitor_id,)
+        ).fetchone()
+        assert monitor["name"] == "example"
+        assert monitor["url"] == "https://example.com"
+        checks = conn.execute(
+            "SELECT * FROM checks WHERE monitor_id = ? ORDER BY ts", (monitor_id,)
+        ).fetchall()
+        assert len(checks) == 2
+        assert [check["status_code"] for check in checks] == [200, 500]
+        assert [check["ok"] for check in checks] == [1, 0]
+        tables = {
+            row["name"]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        assert {"monitors", "checks", "incidents", "schema_migrations"} <= tables
+    finally:
+        conn.close()
+
+
+def test_backup_restore_matches_source(tmp_path, monkeypatch):
+    """Restore verification: the backup file is a self-contained copy of
+    the database, so restoring it (copying it back over the database path)
+    yields exactly the source contents -- monitors, checks and the
+    incident they opened, queryable without any sidecar files."""
+    db_path = tmp_path / "restore-source.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    app_module.init_db()
+    monitor_id = create_monitor(db_path)
+    app_module.record_check(monitor_id, 1, False, 500, 7.0, "HTTP 500")
+    app_module.record_check(monitor_id, 2, False, 500, 7.0, "HTTP 500")
+    assert len(incident_rows(db_path, monitor_id)) == 1
+
+    backup_path = app_module.backup_database(
+        db_path, tmp_path / "backups", keep=7, timestamp="20260102-030405"
+    )
+
+    # Same data as the source, table for table.
+    assert table_dump(backup_path) == table_dump(db_path)
+
+    # And a bare copy of the backup file is a fully working database.
+    restored_path = tmp_path / "restored.db"
+    restored_path.write_bytes(backup_path.read_bytes())
+    conn = sqlite3.connect(restored_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        monitor = conn.execute(
+            "SELECT * FROM monitors WHERE id = ?", (monitor_id,)
+        ).fetchone()
+        assert monitor["state"] == app_module.STATE_DOWN
+        assert monitor["consecutive_failures"] == 2
+        assert len(
+            conn.execute(
+                "SELECT * FROM checks WHERE monitor_id = ?", (monitor_id,)
+            ).fetchall()
+        ) == 2
+        incidents = conn.execute(
+            "SELECT * FROM incidents WHERE monitor_id = ?", (monitor_id,)
+        ).fetchall()
+        assert len(incidents) == 1
+        assert incidents[0]["resolved_at"] is None
+    finally:
+        conn.close()
+
+
+def test_backup_retention_keeps_newest(tmp_path, monkeypatch):
+    db_path = tmp_path / "retention-backup.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    app_module.init_db()
+    create_monitor(db_path)
+
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    # Decoys: pruning only touches files with the backup prefix.
+    (backup_dir / "notes.txt").write_text("keep me")
+    (backup_dir / "other.db").write_bytes(b"not a backup")
+
+    stamps = ("20260101-000001", "20260101-000002", "20260101-000003")
+    for stamp in stamps:
+        app_module.backup_database(db_path, backup_dir, keep=2, timestamp=stamp)
+
+    # With keep=2 only the two newest timestamped files survive; the decoys
+    # are preserved untouched.
+    remaining = sorted(entry.name for entry in backup_dir.iterdir())
+    assert remaining == [
+        "monitors-20260101-000002.db",
+        "monitors-20260101-000003.db",
+        "notes.txt",
+        "other.db",
+    ]
+    assert (backup_dir / "notes.txt").read_text() == "keep me"
+
+
+def test_backup_does_not_disturb_live_connection(tmp_path, monkeypatch):
+    """A backup running while the app holds a live (read) connection must
+    neither block that connection nor miss its data -- under WAL the
+    backup reads a consistent snapshot alongside live readers/writers."""
+    db_path = tmp_path / "live.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    app_module.init_db()
+    monitor_id = create_monitor(db_path)
+    app_module.record_check(monitor_id, 1, True, 200, 5.0, None)
+
+    live = sqlite3.connect(db_path)
+    live.row_factory = sqlite3.Row
+    try:
+        # An open read transaction on the live connection...
+        live.execute("BEGIN")
+        live.execute("SELECT * FROM monitors").fetchall()
+        # ...must not stop a concurrent backup...
+        path = app_module.backup_database(
+            db_path, tmp_path / "backups", keep=7, timestamp="20260102-030405"
+        )
+        conn = sqlite3.connect(path)
+        try:
+            assert len(conn.execute("SELECT * FROM checks").fetchall()) == 1
+        finally:
+            conn.close()
+        # ...and must not disturb the live connection afterwards.
+        assert live.execute("SELECT count(*) FROM checks").fetchone()[0] == 1
+        live.rollback()
+    finally:
+        live.close()
+
+
+def test_backup_loop_survives_failures(tmp_path, monkeypatch):
+    """A failing backup (here: a missing database file) is logged and
+    skipped; the loop keeps running instead of taking the app down."""
+    monkeypatch.setattr(app_module, "BACKUP_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(app_module, "DB_PATH", tmp_path / "missing.db")
+
+    async def run():
+        task = asyncio.create_task(app_module.backup_loop())
+        try:
+            await asyncio.sleep(0.1)
+            assert not task.done(), "backup loop died on a failing backup"
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(run())
+
+
+def test_backup_loop_writes_backups(tmp_path, monkeypatch):
+    """The periodic loop's success path: with a short interval it wakes up
+    after each sleep and writes a valid backup. Sleep-first design: the
+    first backup appears only after the first interval has elapsed."""
+    db_path = tmp_path / "loop.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    app_module.init_db()
+    monitor_id = create_monitor(db_path)
+    app_module.record_check(monitor_id, 1, True, 200, 5.0, None)
+
+    interval = 0.2
+    monkeypatch.setattr(app_module, "BACKUP_INTERVAL_SECONDS", interval)
+    backup_dir = tmp_path / "backups"
+
+    async def run():
+        started = time.monotonic()
+        task = asyncio.create_task(app_module.backup_loop())
+        try:
+            deadline = started + 5.0
+            while not any(backup_dir.glob("monitors-*.db")):
+                if time.monotonic() >= deadline:
+                    pytest.fail("backup_loop never wrote a backup")
+                await asyncio.sleep(0.005)
+            # Sleep-first: the first backup shows up only after the first
+            # interval elapsed, not immediately at startup.
+            assert time.monotonic() - started >= interval * 0.75
+            paths = sorted(backup_dir.glob("monitors-*.db"))
+            conn = sqlite3.connect(paths[-1])
+            try:
+                assert len(conn.execute("SELECT * FROM monitors").fetchall()) == 1
+                assert len(conn.execute("SELECT * FROM checks").fetchall()) == 1
+            finally:
+                conn.close()
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(run())
+
+
+def test_backup_failure_leaves_no_partial_file(tmp_path, monkeypatch):
+    """A backup that dies mid-copy must not leave a partial file behind
+    that a later prune would count as a valid (newest) backup."""
+    db_path = tmp_path / "fail-backup.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    app_module.init_db()
+    create_monitor(db_path)
+    backup_dir = tmp_path / "backups"
+
+    class ExplodingConnection(sqlite3.Connection):
+        def backup(self, target, *args, **kwargs):
+            # Write part of the database, then die mid-copy.
+            target.execute("CREATE TABLE partial(x)")
+            target.commit()
+            raise sqlite3.OperationalError("backup exploded")
+
+    real_connect = sqlite3.connect
+
+    def exploding_connect(*args, **kwargs):
+        kwargs.setdefault("factory", ExplodingConnection)
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(app_module.sqlite3, "connect", exploding_connect)
+    with pytest.raises(sqlite3.OperationalError, match="backup exploded"):
+        app_module.backup_database(
+            db_path, backup_dir, keep=7, timestamp="20260102-030405"
+        )
+
+    # The partially written target is gone; only the (empty) backup
+    # directory, created up front, remains.
+    assert list(backup_dir.iterdir()) == []
+
 
 def test_health_endpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "DB_PATH", tmp_path / "health.db")
@@ -694,6 +983,12 @@ def test_config_defaults_without_env(reload_app_with_env):
     assert app_module.HISTORY_WINDOW == 100
     assert app_module.KEEP_PER_MONITOR == 2000
     assert app_module.DEGRADED_LATENCY_MS == 2000
+    # Backup defaults (roadmap 1d).
+    assert app_module.BACKUP_DIR is None
+    assert app_module.BACKUP_INTERVAL_SECONDS == 3600
+    assert app_module.BACKUP_KEEP == 7
+    # Without PROJECTFIVE_BACKUP_DIR, backups go to "backups" next to the DB.
+    assert app_module.resolve_backup_dir() == app_module.DB_PATH.parent / "backups"
     # Pre-existing env config and the fixed interval bounds are unchanged.
     assert app_module.HOST == "0.0.0.0"
     assert app_module.PORT == 8000
@@ -711,6 +1006,9 @@ def test_config_env_overrides(reload_app_with_env):
             "PROJECTFIVE_STATS_WINDOW": 25,
             "PROJECTFIVE_RETENTION_CHECKS": 50,
             "PROJECTFIVE_DEGRADED_LATENCY_MS": 750,
+            "PROJECTFIVE_BACKUP_DIR": "/tmp/projectfive-backup-dir-test",
+            "PROJECTFIVE_BACKUP_INTERVAL_SECONDS": 60,
+            "PROJECTFIVE_BACKUP_KEEP": 3,
             "PROJECTFIVE_HOST": "127.0.0.1",
             "PROJECTFIVE_PORT": 9001,
         }
@@ -721,6 +1019,10 @@ def test_config_env_overrides(reload_app_with_env):
     assert app_module.HISTORY_WINDOW == 25
     assert app_module.KEEP_PER_MONITOR == 50
     assert app_module.DEGRADED_LATENCY_MS == 750
+    assert app_module.BACKUP_DIR == Path("/tmp/projectfive-backup-dir-test")
+    assert app_module.BACKUP_INTERVAL_SECONDS == 60
+    assert app_module.BACKUP_KEEP == 3
+    assert app_module.resolve_backup_dir() == app_module.BACKUP_DIR
     assert app_module.HOST == "127.0.0.1"
     assert app_module.PORT == 9001
 
@@ -736,6 +1038,15 @@ def test_config_env_overrides(reload_app_with_env):
         ("PROJECTFIVE_STATS_WINDOW", "0"),
         ("PROJECTFIVE_RETENTION_CHECKS", "0"),
         ("PROJECTFIVE_DEGRADED_LATENCY_MS", "0"),
+        ("PROJECTFIVE_BACKUP_INTERVAL_SECONDS", "abc"),
+        ("PROJECTFIVE_BACKUP_INTERVAL_SECONDS", ""),
+        ("PROJECTFIVE_BACKUP_INTERVAL_SECONDS", "0"),
+        ("PROJECTFIVE_BACKUP_INTERVAL_SECONDS", "-1"),
+        ("PROJECTFIVE_BACKUP_KEEP", "abc"),
+        ("PROJECTFIVE_BACKUP_KEEP", "0"),
+        ("PROJECTFIVE_BACKUP_KEEP", "-1"),
+        ("PROJECTFIVE_BACKUP_DIR", ""),
+        ("PROJECTFIVE_BACKUP_DIR", "   "),
     ],
 )
 def test_invalid_config_fails_fast(reload_app_with_env, var, value):
