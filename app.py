@@ -11,8 +11,10 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import math
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -109,6 +111,16 @@ BACKUP_DIR = _env_dir("PROJECTFIVE_BACKUP_DIR")
 BACKUP_INTERVAL_SECONDS = _env_int("PROJECTFIVE_BACKUP_INTERVAL_SECONDS", 3600, minimum=1)
 BACKUP_KEEP = _env_int("PROJECTFIVE_BACKUP_KEEP", 7, minimum=1)
 
+# Rate limiting (roadmap 2b): the mutating /api/* endpoints (create/check/
+# check-all/delete) are limited per client IP so one client cannot use this
+# server to hammer the monitored sites. Sliding window, in-memory only:
+# at most RATE_LIMIT_REQUESTS mutating requests per RATE_LIMIT_WINDOW_SECONDS
+# per IP. GET routes, /health, and the static UI are never limited.
+RATE_LIMIT_REQUESTS = _env_int("PROJECTFIVE_RATE_LIMIT_REQUESTS", 30, minimum=1)
+RATE_LIMIT_WINDOW_SECONDS = _env_int(
+    "PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS", 60, minimum=1
+)
+
 # Optional token auth (roadmap 2a): off unless PROJECTFIVE_ADMIN_TOKEN is
 # configured. PROJECTFIVE_VIEWER_TOKEN adds a read-only token on top of the
 # admin token; it is only valid together with one, because a viewer token
@@ -129,6 +141,57 @@ MAX_INTERVAL = 3600
 STATE_UP = "up"
 STATE_DOWN = "down"
 STATE_UNKNOWN = "unknown"
+
+
+class RateLimiter:
+    """Sliding-window, in-memory rate limiter (roadmap 2b).
+
+    Tracks the timestamp of every accepted request per key, pruning
+    timestamps older than the window on each check, so a key is accepted
+    only while fewer than *max_requests* of its requests were accepted
+    within the last *window_seconds* seconds. Rejected requests are not
+    recorded, so a blocked client cannot extend its own block. The lock
+    keeps concurrent requests (the API runs sync handlers on a threadpool)
+    from racing on a bucket.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: dict[str, list[float]] = {}
+
+    def hit(
+        self,
+        key: str,
+        max_requests: int,
+        window_seconds: int,
+        now: float | None = None,
+    ) -> tuple[bool, int]:
+        """Record one request against *key*; return (allowed, retry_after).
+
+        On refusal, *retry_after* is the whole number of seconds to wait
+        until the oldest request still in the window expires (always at
+        least 1). *now* injects the clock for deterministic tests and
+        defaults to ``time.monotonic()`` (immune to wall-clock jumps).
+        """
+        if now is None:
+            now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            bucket = self._hits.setdefault(key, [])
+            bucket[:] = [ts for ts in bucket if ts > cutoff]
+            if len(bucket) >= max_requests:
+                retry_after = max(1, math.ceil(bucket[0] + window_seconds - now))
+                return False, retry_after
+            bucket.append(now)
+            return True, 0
+
+    def clear(self) -> None:
+        """Drop every recorded hit (used by tests for isolation)."""
+        with self._lock:
+            self._hits.clear()
+
+
+rate_limiter = RateLimiter()
 
 
 def get_conn() -> sqlite3.Connection:
@@ -799,11 +862,41 @@ def require_api_auth(request: Request) -> None:
     raise HTTPException(status_code=401, detail="invalid token")
 
 
+# Shared bucket for requests that carry no client address at all (some
+# proxies strip it): every such request spends one budget together.
+_UNKNOWN_CLIENT = "unknown"
+
+
+def rate_limit_mutation(request: Request) -> None:
+    """Gate the mutating /api/* routes with the in-memory limiter.
+
+    Wired onto the four mutating handlers only (create monitor, check one,
+    check all, delete); GET routes, /health, and the static UI never reach
+    it. The budget is keyed by client IP, so one busy client cannot
+    exhaust another's -- and it is *not* exempt for the admin token: the
+    point is protecting the monitored sites from being hammered through
+    this server, whoever the caller is. Over the limit: 429 with a
+    ``Retry-After`` header telling the client how long to wait.
+    """
+    client = request.client
+    key = client.host if client is not None and client.host else _UNKNOWN_CLIENT
+    allowed, retry_after = rate_limiter.hit(
+        key, RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW_SECONDS
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="rate limit exceeded: too many mutating requests",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
 # Every /api/* route lives on this router, so the auth dependency is declared
 # in exactly one place (roadmap 2a) and no endpoint decorator repeats it.
 # /health, /, and /static stay on the app itself and are never gated: health
 # probes and the page shell must work; only the API calls from the page are
-# authenticated.
+# authenticated. The rate-limit dependency (roadmap 2b) is the opposite case:
+# it is wired onto the mutating handlers only, where hammering is possible.
 api = APIRouter(prefix="/api", dependencies=[Depends(require_api_auth)])
 
 
@@ -839,7 +932,11 @@ def list_monitors() -> list[dict]:
         conn.close()
 
 
-@api.post("/monitors", status_code=201)
+@api.post(
+    "/monitors",
+    status_code=201,
+    dependencies=[Depends(rate_limit_mutation)],
+)
 def create_monitor(monitor: MonitorIn) -> dict:
     url = monitor.url.strip()
     parsed = urlparse(url)
@@ -858,7 +955,11 @@ def create_monitor(monitor: MonitorIn) -> dict:
         conn.close()
 
 
-@api.delete("/monitors/{monitor_id}", status_code=204)
+@api.delete(
+    "/monitors/{monitor_id}",
+    status_code=204,
+    dependencies=[Depends(rate_limit_mutation)],
+)
 def delete_monitor(monitor_id: int) -> None:
     conn = get_conn()
     try:
@@ -872,7 +973,11 @@ def delete_monitor(monitor_id: int) -> None:
         raise HTTPException(status_code=404, detail="monitor not found")
 
 
-@api.post("/monitors/{monitor_id}/check", status_code=201)
+@api.post(
+    "/monitors/{monitor_id}/check",
+    status_code=201,
+    dependencies=[Depends(rate_limit_mutation)],
+)
 async def check_now(monitor_id: int) -> dict:
     conn = get_conn()
     try:
@@ -884,7 +989,7 @@ async def check_now(monitor_id: int) -> dict:
     return await check_once(app.state.http, dict(row))
 
 
-@api.post("/check-all")
+@api.post("/check-all", dependencies=[Depends(rate_limit_mutation)])
 async def check_all() -> list[dict]:
     """Force-check every monitor at once. Because all checks record (nearly)
     the same timestamp, this also re-aligns the monitors' schedules: later

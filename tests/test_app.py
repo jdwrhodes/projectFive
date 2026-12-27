@@ -29,7 +29,17 @@ ENV_CONFIG_VARS = (
     "PROJECTFIVE_BACKUP_KEEP",
     "PROJECTFIVE_ADMIN_TOKEN",
     "PROJECTFIVE_VIEWER_TOKEN",
+    "PROJECTFIVE_RATE_LIMIT_REQUESTS",
+    "PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS",
 )
+
+
+@pytest.fixture(autouse=True)
+def clear_rate_limiter():
+    """Start every test with an empty limiter: the in-memory buckets are
+    module state, so without this a mutation-heavy test could leak its
+    budget into the next one (reloads create a fresh limiter anyway)."""
+    app_module.rate_limiter.clear()
 
 
 @pytest.fixture
@@ -989,6 +999,9 @@ def test_config_defaults_without_env(reload_app_with_env):
     assert app_module.BACKUP_DIR is None
     assert app_module.BACKUP_INTERVAL_SECONDS == 3600
     assert app_module.BACKUP_KEEP == 7
+    # Rate-limit defaults (roadmap 2b).
+    assert app_module.RATE_LIMIT_REQUESTS == 30
+    assert app_module.RATE_LIMIT_WINDOW_SECONDS == 60
     # Without PROJECTFIVE_BACKUP_DIR, backups go to "backups" next to the DB.
     assert app_module.resolve_backup_dir() == app_module.DB_PATH.parent / "backups"
     # Pre-existing env config and the fixed interval bounds are unchanged.
@@ -1013,6 +1026,8 @@ def test_config_env_overrides(reload_app_with_env):
             "PROJECTFIVE_BACKUP_KEEP": 3,
             "PROJECTFIVE_HOST": "127.0.0.1",
             "PROJECTFIVE_PORT": 9001,
+            "PROJECTFIVE_RATE_LIMIT_REQUESTS": 10,
+            "PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS": 5,
         }
     )
     assert app_module.TICK_SECONDS == 7
@@ -1027,6 +1042,8 @@ def test_config_env_overrides(reload_app_with_env):
     assert app_module.resolve_backup_dir() == app_module.BACKUP_DIR
     assert app_module.HOST == "127.0.0.1"
     assert app_module.PORT == 9001
+    assert app_module.RATE_LIMIT_REQUESTS == 10
+    assert app_module.RATE_LIMIT_WINDOW_SECONDS == 5
 
 
 @pytest.mark.parametrize(
@@ -1049,6 +1066,12 @@ def test_config_env_overrides(reload_app_with_env):
         ("PROJECTFIVE_BACKUP_KEEP", "-1"),
         ("PROJECTFIVE_BACKUP_DIR", ""),
         ("PROJECTFIVE_BACKUP_DIR", "   "),
+        ("PROJECTFIVE_RATE_LIMIT_REQUESTS", "abc"),
+        ("PROJECTFIVE_RATE_LIMIT_REQUESTS", "0"),
+        ("PROJECTFIVE_RATE_LIMIT_REQUESTS", "-1"),
+        ("PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS", "abc"),
+        ("PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS", "0"),
+        ("PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS", "-5"),
     ],
 )
 def test_invalid_config_fails_fast(reload_app_with_env, var, value):
@@ -1272,3 +1295,166 @@ def test_viewer_token_without_admin_fails_fast(reload_app_with_env):
         match="PROJECTFIVE_VIEWER_TOKEN requires PROJECTFIVE_ADMIN_TOKEN",
     ):
         reload_app_with_env({"PROJECTFIVE_VIEWER_TOKEN": TEST_VIEWER_TOKEN})
+
+
+# --- Rate limiting (roadmap 2b) ------------------------------------------------
+
+
+def test_mutating_requests_are_rate_limited(reload_app_with_env, tmp_path, monkeypatch):
+    """With a low limit the first N mutations succeed and the N+1th gets a
+    429 with a Retry-After header and a JSON error body. The budget is
+    shared across all four mutating endpoints -- they protect the same
+    monitored sites, so hammering via any of them counts."""
+    reload_app_with_env(
+        {
+            "PROJECTFIVE_RATE_LIMIT_REQUESTS": 3,
+            "PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS": 60,
+        }
+    )
+    use_quiet_scheduler(monkeypatch, tmp_path / "rl-budget.db")
+    stub_check_once(monkeypatch)
+
+    with TestClient(app_module.app) as client:
+        for _ in range(3):
+            assert client.post("/api/monitors", json=MONITOR_PAYLOAD).status_code == 201
+        # The budget spans endpoints: one more mutation of any kind is 429.
+        limited = client.post("/api/check-all")
+        assert limited.status_code == 429
+        assert limited.json()["detail"]
+        retry_after = int(limited.headers["Retry-After"])
+        assert 1 <= retry_after <= 60
+
+
+def test_rate_limit_leaves_reads_and_health_unlimited(
+    reload_app_with_env, tmp_path, monkeypatch
+):
+    """Exhausting the mutation budget must not touch GETs, /health, or the
+    static UI: the limiter exists to protect the monitored sites from
+    mutations, not to gate the status page."""
+    reload_app_with_env(
+        {
+            "PROJECTFIVE_RATE_LIMIT_REQUESTS": 1,
+            "PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS": 60,
+        }
+    )
+    use_quiet_scheduler(monkeypatch, tmp_path / "rl-reads.db")
+
+    with TestClient(app_module.app) as client:
+        created = client.post("/api/monitors", json=MONITOR_PAYLOAD)
+        assert created.status_code == 201
+        monitor_id = created.json()["id"]
+        assert client.post("/api/monitors", json=MONITOR_PAYLOAD).status_code == 429
+
+        assert client.get("/api/monitors").status_code == 200
+        assert client.get(f"/api/monitors/{monitor_id}/checks").status_code == 200
+        assert client.get(f"/api/monitors/{monitor_id}/incidents").status_code == 200
+        assert client.get("/health").status_code == 200
+        assert client.get("/").status_code == 200
+        assert client.get("/static/index.html").status_code == 200
+
+
+def test_rate_limit_window_expires(reload_app_with_env, tmp_path, monkeypatch):
+    """A blocked request is allowed again once the window has passed: the
+    limiter prunes timestamps older than the window on every check. One
+    short sleep (just over the 1 s window) keeps this deterministic."""
+    reload_app_with_env(
+        {
+            "PROJECTFIVE_RATE_LIMIT_REQUESTS": 1,
+            "PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS": 1,
+        }
+    )
+    use_quiet_scheduler(monkeypatch, tmp_path / "rl-expiry.db")
+
+    with TestClient(app_module.app) as client:
+        assert client.post("/api/monitors", json=MONITOR_PAYLOAD).status_code == 201
+        assert client.post("/api/monitors", json=MONITOR_PAYLOAD).status_code == 429
+        time.sleep(1.05)
+        assert client.post("/api/monitors", json=MONITOR_PAYLOAD).status_code == 201
+
+
+def test_rate_limiter_pruning_and_retry_after():
+    """Unit test of the window logic with an injected clock (no sleeping):
+    per-key buckets, pruning of stale timestamps, refusals that do not
+    extend the window, Retry-After = seconds until the oldest request in
+    the window expires (never below 1), and clear() resetting everything."""
+    limiter = app_module.RateLimiter()
+
+    # Two hits within the window are accepted for key "a"...
+    assert limiter.hit("a", 2, 10, now=0.0) == (True, 0)
+    assert limiter.hit("a", 2, 10, now=1.0) == (True, 0)
+    # ...the third is refused, Retry-After until t=0.0 expires (10 - 2).
+    assert limiter.hit("a", 2, 10, now=2.0) == (False, 8)
+    # A refusal must not extend the block: at t=9.5 both original hits are
+    # still in the window, and Retry-After clamps to at least 1 second.
+    assert limiter.hit("a", 2, 10, now=9.5) == (False, 1)
+    # At t=10.5 the t=0.0 hit has been pruned (only t=1.0 remains), so the
+    # request is accepted again.
+    assert limiter.hit("a", 2, 10, now=10.5) == (True, 0)
+
+    # Keys are independent: "b" has its own budget.
+    assert limiter.hit("b", 2, 10, now=10.6) == (True, 0)
+    assert limiter.hit("b", 2, 10, now=10.7) == (True, 0)
+    assert limiter.hit("b", 2, 10, now=10.8) == (False, 10)  # expires at 20.6
+
+    # clear() resets every bucket.
+    limiter.clear()
+    assert limiter.hit("a", 2, 10, now=10.9) == (True, 0)
+
+
+def test_rate_limit_is_per_client_ip(reload_app_with_env, tmp_path, monkeypatch):
+    """Each client IP gets its own budget: TestClient's `client` argument
+    sets the peer address the ASGI scope reports, so two distinct clients
+    can be exercised against the same app."""
+    reload_app_with_env(
+        {
+            "PROJECTFIVE_RATE_LIMIT_REQUESTS": 2,
+            "PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS": 60,
+        }
+    )
+    use_quiet_scheduler(monkeypatch, tmp_path / "rl-per-ip.db")
+    stub_check_once(monkeypatch)
+
+    client_a = TestClient(app_module.app, client=("10.0.0.1", 5555))
+    client_b = TestClient(app_module.app, client=("10.0.0.2", 5556))
+    with client_a, client_b:
+        # Client A exhausts its budget...
+        assert client_a.post("/api/monitors", json=MONITOR_PAYLOAD).status_code == 201
+        assert client_a.post("/api/check-all").status_code == 200
+        assert client_a.post("/api/monitors", json=MONITOR_PAYLOAD).status_code == 429
+        # ...without touching client B's.
+        assert client_b.post("/api/monitors", json=MONITOR_PAYLOAD).status_code == 201
+        assert client_b.post("/api/check-all").status_code == 200
+        assert client_b.post("/api/monitors", json=MONITOR_PAYLOAD).status_code == 429
+
+
+def test_admin_token_is_not_exempt_and_auth_runs_first(
+    reload_app_with_env, tmp_path, monkeypatch
+):
+    """The limiter protects the monitored sites, not the callers: a valid
+    admin token is rate-limited like anyone else. And because the auth
+    dependency (router-level) runs before the rate-limit dependency
+    (endpoint-level), refused unauthenticated requests spend nobody's
+    budget."""
+    reload_app_with_env(
+        {
+            "PROJECTFIVE_ADMIN_TOKEN": TEST_ADMIN_TOKEN,
+            "PROJECTFIVE_RATE_LIMIT_REQUESTS": 2,
+            "PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS": 60,
+        }
+    )
+    use_quiet_scheduler(monkeypatch, tmp_path / "rl-admin.db")
+    admin = bearer(TEST_ADMIN_TOKEN)
+
+    with TestClient(app_module.app) as client:
+        # Unauthenticated mutations are refused by auth (401) without
+        # spending any budget...
+        for _ in range(5):
+            assert client.post("/api/monitors", json=MONITOR_PAYLOAD).status_code == 401
+        # ...so the two authenticated mutations still go through...
+        for _ in range(2):
+            created = client.post("/api/monitors", json=MONITOR_PAYLOAD, headers=admin)
+            assert created.status_code == 201
+        # ...and the third is 429 even with a valid admin token.
+        limited = client.post("/api/monitors", json=MONITOR_PAYLOAD, headers=admin)
+        assert limited.status_code == 429
+        assert 1 <= int(limited.headers["Retry-After"]) <= 60
