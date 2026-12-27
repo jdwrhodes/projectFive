@@ -32,6 +32,13 @@ Continues the app series started in
   per client IP on create/check/check-all/delete, answered with 429 +
   `Retry-After`. GETs, `/health`, and the UI are never limited; see
   Configuration → Rate limiting.
+- Added an SSRF guard for monitor URLs (roadmap 2c): monitors must point at
+  public internet addresses — loopback, private (RFC1918), link-local
+  (including the 169.254.169.254 cloud-metadata endpoint), multicast,
+  reserved, and unspecified targets are rejected at creation and re-checked
+  before every check and every redirect hop. `PROJECTFIVE_ALLOW_PRIVATE_URLS`
+  (default false) disables the guard for trusted LAN monitoring; see
+  Configuration → SSRF guard.
 
 ## Setup
 
@@ -67,10 +74,11 @@ uv pip install --python .venv/bin/python pytest
   via `httpx`. The *Check all now* button force-checks every monitor at once,
   which also re-aligns their schedules so later checks keep firing in the
   same tick.
-- A raw check is an HTTP GET (redirects followed, 10 s timeout). Status < 400
-  is a successful raw check; error statuses, DNS failures, refused connections,
-  and timeouts are failures. Every check stores its timestamp, status code,
-  latency in ms, and error.
+- A raw check is an HTTP GET (redirects followed, 10 s timeout; every hop is
+  re-validated by the SSRF guard — see *Configuration → SSRF guard*). Status
+  < 400 is a successful raw check; error statuses, DNS failures, refused
+  connections, and timeouts are failures. Every check stores its timestamp,
+  status code, latency in ms, and error.
 - A monitor is marked **DOWN** only after 2 consecutive failures; one success
   marks it **UP** again. State transitions create and resolve incident records,
   and the status page shows active downtime. Existing databases are migrated
@@ -165,6 +173,7 @@ same way).
 | `PROJECTFIVE_VIEWER_TOKEN` | *(unset)* | token string | Read-only API token (GET `/api/*` only); only valid together with `PROJECTFIVE_ADMIN_TOKEN` |
 | `PROJECTFIVE_RATE_LIMIT_REQUESTS` | `30` | integer ≥ 1 | Mutating API requests allowed per client IP per window (see *Rate limiting* below) |
 | `PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS` | `60` | integer ≥ 1 | Length of the sliding window the mutating-request limit applies to |
+| `PROJECTFIVE_ALLOW_PRIVATE_URLS` | `false` | boolean (`1/0`, `true/false`, `yes/no`, `on/off`) | Disables the SSRF guard, allowing monitors pointed at private/loopback/link-local addresses (see *SSRF guard* below) |
 
 Monitor intervals stay 15 s – 1 h (`MIN_INTERVAL` / `MAX_INTERVAL` in
 `app.py`), chosen per monitor in the UI; those bounds are fixed by design.
@@ -207,6 +216,45 @@ page are never rate limited, so the page keeps polling normally. The limit
 applies to the admin token too — it protects the monitored sites, not the
 caller — and each client IP gets its own budget. Unauthenticated requests
 refused by auth (401/403) don't spend any budget.
+
+### SSRF guard
+
+Anyone who can add a monitor could otherwise point it at localhost, a
+private/LAN address, or a cloud-metadata endpoint (169.254.169.254) and have
+this server fetch it — a server-side request forgery vector. The guard blocks
+that, at two points:
+
+- **Creation** (`POST /api/monitors`): the URL's hostname is resolved and
+  the monitor is rejected with **422** if the host is — or resolves to — a
+  non-public address: loopback, private (RFC1918), link-local (169.254.0.0/16
+  includes the metadata endpoint), multicast, reserved, or unspecified.
+  Literal IP hosts are classified directly (no DNS); hostnames go through
+  the system resolver. An unresolvable hostname is rejected too — the guard
+  fails closed, since it cannot prove the host public.
+- **Check time**: every request re-validates its target *before* it is
+  issued, and redirects are policed hop by hop — httpx's automatic redirect
+  following is disabled for checks, and each `Location` target is resolved
+  and classified before the next request is made (capped at 10 hops). A
+  public URL that 302s to an internal address fails the check instead of
+  being fetched. Re-validating at check time (not just creation) also closes
+  the DNS-rebinding window between create and check: a hostname that
+  resolved publicly at creation can resolve privately later, and the check
+  will refuse to fetch it.
+
+**Opt-out for trusted LAN monitoring:** the owner may monitor LAN services,
+so `PROJECTFIVE_ALLOW_PRIVATE_URLS` (e.g. `1` or `true`) disables the guard
+entirely — monitors may then point at private/loopback/link-local
+addresses. The default (`false`) is the safe one: private destinations are
+blocked.
+
+**Known limitation (DNS rebinding at connect time):** validation resolves
+the hostname immediately before the request, but httpx performs its own
+resolution when connecting. Between those two lookups a malicious DNS
+server could answer the guard with a public address and the connection with
+a private one. Closing that gap completely would mean pinning the validated
+IP into the connection (custom transport with Host/SNI handling), which is
+out of scope; check-time validation shrinks the exposure window to that
+race.
 
 ### Durability
 

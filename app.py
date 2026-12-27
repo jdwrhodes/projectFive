@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import logging
 import math
 import os
+import socket
 import sqlite3
 import threading
 import time
@@ -85,6 +87,27 @@ def _env_token(name: str) -> str | None:
     return raw.strip() or None
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    """Read a boolean tunable from the environment, failing fast on bad input.
+
+    Accepts 1/0, true/false, yes/no, on/off (case-insensitive, surrounding
+    whitespace ignored). An unset variable falls back to *default*; any other
+    value raises ValueError at import time, matching the fail-fast contract
+    of _env_int().
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"{name} must be a boolean (1/0, true/false, yes/no, on/off), got {raw!r}"
+    )
+
+
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.getenv("PROJECTFIVE_DB_PATH", str(BASE_DIR / "monitors.db")))
 STATIC_DIR = BASE_DIR / "static"
@@ -120,6 +143,14 @@ RATE_LIMIT_REQUESTS = _env_int("PROJECTFIVE_RATE_LIMIT_REQUESTS", 30, minimum=1)
 RATE_LIMIT_WINDOW_SECONDS = _env_int(
     "PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS", 60, minimum=1
 )
+
+# SSRF guard (roadmap 2c): monitor URLs must point at public internet
+# addresses -- this server never fetches loopback/private/link-local
+# (169.254.0.0/16 includes the cloud-metadata endpoint)/multicast/reserved/
+# unspecified targets, whether the URL is created, checked, or redirected
+# through. PROJECTFIVE_ALLOW_PRIVATE_URLS disables the guard entirely for
+# trusted LAN monitoring; the default (false) is the safe one.
+ALLOW_PRIVATE_URLS = _env_bool("PROJECTFIVE_ALLOW_PRIVATE_URLS", False)
 
 # Optional token auth (roadmap 2a): off unless PROJECTFIVE_ADMIN_TOKEN is
 # configured. PROJECTFIVE_VIEWER_TOKEN adds a read-only token on top of the
@@ -699,16 +730,157 @@ def get_monitor(conn: sqlite3.Connection, monitor_id: int) -> sqlite3.Row | None
     return conn.execute("SELECT * FROM monitors WHERE id = ?", (monitor_id,)).fetchone()
 
 
+class SSRFGuardError(ValueError):
+    """A monitor URL (or redirect hop) points at a non-public destination.
+
+    Raised by the SSRF guard (roadmap 2c) when a URL's host is, or resolves
+    to, an address outside the public internet: loopback, private (RFC1918),
+    link-local (169.254.0.0/16 covers the cloud-metadata endpoint),
+    multicast, reserved, or unspecified. Monitor creation answers 422; a
+    check records a failed check instead of fetching the target.
+    """
+
+
+# Redirect hops a single check follows before failing. The guard
+# re-validates every hop; this bound also breaks redirect loops.
+MAX_REDIRECT_HOPS = 10
+
+
+def _is_public_address(address: str) -> bool:
+    """True if *address* is a globally-routable public IP address.
+
+    Every non-public category is rejected explicitly -- loopback, private,
+    link-local, multicast, reserved, unspecified -- and the address must
+    additionally pass ``is_global``. The explicit checks are not redundant:
+    Python's ``is_global`` has quirks (it reports multicast addresses such
+    as 224.0.0.1 as global, and its special-purpose ranges differ between
+    Python versions), while ``is_global`` alone would let ranges like
+    100.64.0.0/10 (CGNAT, not globally routable) slip through on versions
+    that do not mark them private. IPv4-mapped IPv6 literals are unwrapped
+    to their embedded v4 address first, so ``::ffff:127.0.0.1`` cannot
+    bypass the classification.
+    """
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def _resolve_addresses(host: str) -> list[str]:
+    """Every address *host* maps to.
+
+    Literal IP hosts short-circuit (no DNS needed); hostnames go through
+    the system resolver. Blocking by design -- callers on the event loop
+    (check_once) offload it to a worker thread.
+    """
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return [host]
+    return [
+        info[4][0]
+        for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    ]
+
+
+def validate_public_url(url: str) -> None:
+    """Reject *url* unless its host is a public internet address (SSRF
+    guard, roadmap 2c).
+
+    Raises SSRFGuardError for a non-http(s) scheme, a missing hostname, a
+    host that resolves to no addresses at all, or any host that is -- or
+    resolves to -- a non-public address. Literal IP hosts are classified
+    directly; hostnames are resolved via DNS first.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise SSRFGuardError(f"url scheme {parsed.scheme!r} is not http(s)")
+    host = parsed.hostname
+    if not host:
+        raise SSRFGuardError("url has no hostname")
+    addresses = _resolve_addresses(host)
+    if not addresses:
+        # Fail closed: a host that resolves to nothing at all must not
+        # vacuously pass the loop below.
+        raise SSRFGuardError(f"{host!r} resolved to no addresses")
+    for address in addresses:
+        if not _is_public_address(address):
+            raise SSRFGuardError(f"{host!r} is not a public address ({address})")
+
+
+async def _validate_url_async(url: str) -> None:
+    """validate_public_url() for the async check path: the blocking
+    resolver call runs in a worker thread so the event loop keeps serving."""
+    await asyncio.to_thread(validate_public_url, url)
+
+
+async def _guarded_get(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    """GET *url* under the SSRF guard, following redirects manually.
+
+    Every request -- the first one and every redirect hop -- is validated
+    (its host must be, or resolve to, public addresses) before it is
+    issued. Redirects are deliberately *not* left to httpx
+    (``follow_redirects=False`` per request, overriding whatever the client
+    was configured with): httpx would connect to a redirect target before
+    any validation could see it, which is exactly the hole a public URL
+    302-ing to an internal address would exploit. With
+    ALLOW_PRIVATE_URLS set the guard is skipped entirely and redirects are
+    still followed, but capped at MAX_REDIRECT_HOPS (httpx's own default
+    cap was 20).
+    """
+    guard = not ALLOW_PRIVATE_URLS
+    if guard:
+        await _validate_url_async(url)
+    current = url
+    for _ in range(MAX_REDIRECT_HOPS + 1):
+        resp = await client.get(current, follow_redirects=False)
+        if not resp.has_redirect_location:
+            return resp
+        next_url = str(resp.url.join(resp.headers["location"]))
+        if guard:
+            await _validate_url_async(next_url)
+        current = next_url
+    raise SSRFGuardError(f"too many redirects (limit {MAX_REDIRECT_HOPS})")
+
+
 async def check_once(client: httpx.AsyncClient, monitor: dict) -> dict:
-    """Run a single HTTP check and record its raw result and verdict."""
+    """Run a single HTTP check and record its raw result and verdict.
+
+    The SSRF guard (roadmap 2c) validates the URL before *every* request,
+    not just at creation: a hostname that resolved publicly when the
+    monitor was created can resolve privately by check time (DNS
+    rebinding), so check_once re-resolves and re-classifies before the
+    request -- and again for every redirect hop. Residual risk: between
+    this validation and httpx's own connect-time resolution, a malicious
+    DNS server could answer the guard with a public address and the
+    connection with a private one; closing that gap entirely would mean
+    pinning the validated IP into the connection (custom transport with
+    Host/SNI handling), which is out of scope here. With
+    PROJECTFIVE_ALLOW_PRIVATE_URLS set, the guard is disabled.
+    """
     started = time.perf_counter()
     ok, status_code, error = False, None, None
     try:
-        resp = await client.get(monitor["url"])
+        resp = await _guarded_get(client, monitor["url"])
         status_code = resp.status_code
         ok = status_code < 400
         if not ok:
             error = f"HTTP {status_code}"
+    except SSRFGuardError as exc:
+        error = f"SSRF guard: {exc}"
     except Exception as exc:  # timeouts, DNS, refused connections, ...
         msg = str(exc).strip()
         error = type(exc).__name__ + (f": {msg}" if msg else "")
@@ -781,7 +953,10 @@ async def lifespan(app: FastAPI):
     init_db()
     app.state.http = httpx.AsyncClient(
         timeout=httpx.Timeout(CHECK_TIMEOUT_SECONDS),
-        follow_redirects=True,
+        # Redirects are policed hop by hop by check_once()'s SSRF guard
+        # (roadmap 2c), which re-validates every Location target before
+        # following it -- the client itself must never follow one.
+        follow_redirects=False,
         headers={"User-Agent": "projectFive-uptime/1.0"},
     )
     app.state.last_tick = time.time()
@@ -942,6 +1117,20 @@ def create_monitor(monitor: MonitorIn) -> dict:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise HTTPException(status_code=422, detail="url must be an http(s) URL")
+    if not ALLOW_PRIVATE_URLS:
+        # SSRF guard (roadmap 2c): fail closed -- an unresolvable hostname
+        # is rejected too, since the guard cannot prove it public. This is
+        # the early check; check_once() re-validates before every request,
+        # so a hostname that later stops resolving fails its checks rather
+        # than blocking creation forever.
+        try:
+            validate_public_url(url)
+        except SSRFGuardError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except socket.gaierror:
+            raise HTTPException(
+                status_code=422, detail="url hostname could not be resolved"
+            ) from None
     conn = get_conn()
     try:
         cur = conn.execute(

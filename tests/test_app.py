@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import os
+import socket
 import sqlite3
 import threading
 import time
@@ -31,6 +32,7 @@ ENV_CONFIG_VARS = (
     "PROJECTFIVE_VIEWER_TOKEN",
     "PROJECTFIVE_RATE_LIMIT_REQUESTS",
     "PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS",
+    "PROJECTFIVE_ALLOW_PRIVATE_URLS",
 )
 
 
@@ -40,6 +42,41 @@ def clear_rate_limiter():
     module state, so without this a mutation-heavy test could leak its
     budget into the next one (reloads create a fresh limiter anyway)."""
     app_module.rate_limiter.clear()
+
+
+# The public address every mocked hostname resolves to by default (the
+# real address of example.com, for flavour).
+PUBLIC_TEST_IP = "93.184.216.34"
+
+
+@pytest.fixture(autouse=True)
+def mock_dns(monkeypatch):
+    """Keep the SSRF guard's DNS off the real network (roadmap 2c).
+
+    Every hostname resolves to a public address by default -- localhost
+    resolves to 127.0.0.1, like the real world -- and a test can override
+    individual hosts through the yielded mapping (e.g. to simulate a
+    hostname that resolves privately; an empty list simulates a hostname
+    that resolves to nothing at all). socket.getaddrinfo is patched (not
+    an app-module attribute) so the mock also survives importlib.reload()
+    in the env-config tests.
+    """
+    overrides: dict[str, list[str]] = {}
+
+    def fake_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if host in overrides:
+            addresses = overrides[host]
+            if not addresses:
+                return []
+            address = addresses[0]
+        elif host == "localhost":
+            address = "127.0.0.1"
+        else:
+            address = PUBLIC_TEST_IP
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (address, 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    return overrides
 
 
 @pytest.fixture
@@ -1002,6 +1039,8 @@ def test_config_defaults_without_env(reload_app_with_env):
     # Rate-limit defaults (roadmap 2b).
     assert app_module.RATE_LIMIT_REQUESTS == 30
     assert app_module.RATE_LIMIT_WINDOW_SECONDS == 60
+    # SSRF guard default (roadmap 2c): private URLs are blocked.
+    assert app_module.ALLOW_PRIVATE_URLS is False
     # Without PROJECTFIVE_BACKUP_DIR, backups go to "backups" next to the DB.
     assert app_module.resolve_backup_dir() == app_module.DB_PATH.parent / "backups"
     # Pre-existing env config and the fixed interval bounds are unchanged.
@@ -1028,6 +1067,7 @@ def test_config_env_overrides(reload_app_with_env):
             "PROJECTFIVE_PORT": 9001,
             "PROJECTFIVE_RATE_LIMIT_REQUESTS": 10,
             "PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS": 5,
+            "PROJECTFIVE_ALLOW_PRIVATE_URLS": "true",
         }
     )
     assert app_module.TICK_SECONDS == 7
@@ -1044,6 +1084,7 @@ def test_config_env_overrides(reload_app_with_env):
     assert app_module.PORT == 9001
     assert app_module.RATE_LIMIT_REQUESTS == 10
     assert app_module.RATE_LIMIT_WINDOW_SECONDS == 5
+    assert app_module.ALLOW_PRIVATE_URLS is True
 
 
 @pytest.mark.parametrize(
@@ -1072,6 +1113,8 @@ def test_config_env_overrides(reload_app_with_env):
         ("PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS", "abc"),
         ("PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS", "0"),
         ("PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS", "-5"),
+        ("PROJECTFIVE_ALLOW_PRIVATE_URLS", "maybe"),
+        ("PROJECTFIVE_ALLOW_PRIVATE_URLS", ""),
     ],
 )
 def test_invalid_config_fails_fast(reload_app_with_env, var, value):
@@ -1458,3 +1501,352 @@ def test_admin_token_is_not_exempt_and_auth_runs_first(
         limited = client.post("/api/monitors", json=MONITOR_PAYLOAD, headers=admin)
         assert limited.status_code == 429
         assert 1 <= int(limited.headers["Retry-After"]) <= 60
+
+
+# --- SSRF guard (roadmap 2c) --------------------------------------------------
+
+PRIVATE_URLS = [
+    "http://127.0.0.1/",
+    "http://localhost/",
+    "http://10.0.0.1/",
+    "http://192.168.1.1/",
+    "http://172.16.0.1/",
+    "http://169.254.169.254/",
+    "http://[::1]/",
+    "http://0.0.0.0/",
+]
+
+
+def test_is_public_address_classification():
+    """Direct test of the IP classifier: public addresses pass; every
+    non-public category is rejected -- including the multicast quirk
+    (Python reports 224.0.0.1 as is_global) and CGNAT (100.64.0.0/10 is
+    not globally routable)."""
+    classify = app_module._is_public_address
+    assert classify("8.8.8.8")
+    assert classify("93.184.216.34")
+    assert classify("2001:4860:4860::8888")
+    for address in (
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "0.0.0.0",
+        "224.0.0.1",
+        "240.0.0.1",
+        "100.64.0.1",
+        "::1",
+        "::",
+        "fe80::1",
+        "fd00::1",
+        "::ffff:127.0.0.1",
+        "not-an-ip",
+    ):
+        assert not classify(address), address
+
+
+@pytest.mark.parametrize("url", PRIVATE_URLS)
+def test_create_rejects_private_urls(url, reload_app_with_env, tmp_path, monkeypatch):
+    """The guard rejects loopback, private, link-local/metadata, multicast,
+    reserved, and unspecified targets at creation -- with 422, like every
+    other bad URL. (The non-http scheme case keeps its original 422 from
+    test_api_crud_and_incidents.)"""
+    reload_app_with_env({})
+    use_quiet_scheduler(monkeypatch, tmp_path / "ssrf-create.db")
+
+    with TestClient(app_module.app) as client:
+        response = client.post(
+            "/api/monitors",
+            json={"name": "sneaky", "url": url, "interval_seconds": 60},
+        )
+        assert response.status_code == 422
+        assert "public" in response.json()["detail"]
+        # Nothing was stored.
+        assert client.get("/api/monitors").json() == []
+
+
+@pytest.mark.parametrize("url", ["https://example.com", "http://93.184.216.34/"])
+def test_create_accepts_public_urls(url, reload_app_with_env, tmp_path, monkeypatch):
+    """Public hostnames (resolved through the mocked DNS) and literal
+    public IPs are accepted at creation."""
+    reload_app_with_env({})
+    use_quiet_scheduler(monkeypatch, tmp_path / "ssrf-public.db")
+
+    with TestClient(app_module.app) as client:
+        response = client.post(
+            "/api/monitors",
+            json={"name": "public", "url": url, "interval_seconds": 60},
+        )
+        assert response.status_code == 201
+        assert response.json()["url"] == url
+
+
+def test_create_rejects_unresolvable_hostname(
+    reload_app_with_env, tmp_path, monkeypatch
+):
+    """Fail closed: a hostname DNS cannot resolve is rejected too, since
+    the guard cannot prove it public."""
+    reload_app_with_env({})
+    use_quiet_scheduler(monkeypatch, tmp_path / "ssrf-nxdomain.db")
+
+    def no_dns(*args, **kwargs):
+        raise socket.gaierror("nodename nor servname provided, or not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", no_dns)
+    with TestClient(app_module.app) as client:
+        response = client.post(
+            "/api/monitors",
+            json={"name": "ghost", "url": "https://nx.example/", "interval_seconds": 60},
+        )
+        assert response.status_code == 422
+        assert "could not be resolved" in response.json()["detail"]
+
+
+def test_create_rejects_empty_dns_resolution(
+    reload_app_with_env, tmp_path, monkeypatch, mock_dns
+):
+    """Fail closed: a hostname that resolves to no addresses at all is
+    rejected too -- an empty resolution must not vacuously pass the
+    guard's address loop."""
+    reload_app_with_env({})
+    use_quiet_scheduler(monkeypatch, tmp_path / "ssrf-empty-dns.db")
+    mock_dns["empty.example"] = []
+
+    with TestClient(app_module.app) as client:
+        response = client.post(
+            "/api/monitors",
+            json={
+                "name": "ghost",
+                "url": "https://empty.example/",
+                "interval_seconds": 60,
+            },
+        )
+        assert response.status_code == 422
+        assert "no addresses" in response.json()["detail"]
+
+
+def test_check_once_blocks_redirect_to_private_address(db, mock_dns):
+    """A public URL that 302s to a loopback address must fail the check
+    without the private target ever being fetched."""
+    monitor_id = create_monitor(db)
+    requested: list[str] = []
+
+    def handler(request):
+        requested.append(str(request.url))
+        if request.url.host == "example.com":
+            return httpx.Response(
+                302, headers={"location": "http://127.0.0.1/admin"}, request=request
+            )
+        return httpx.Response(200, request=request)
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_check():
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await app_module.check_once(
+                client, {"id": monitor_id, "url": "https://example.com/"}
+            )
+
+    result = asyncio.run(run_check())
+    assert result["ok"] is False
+    assert result["status_code"] is None
+    assert "SSRF guard" in result["error"]
+    # Only the public URL was fetched; the private hop never was.
+    assert requested == ["https://example.com/"]
+
+
+def test_check_once_blocks_redirect_to_private_hostname(db, mock_dns):
+    """Same, for a redirect whose hostname resolves privately (the
+    mock DNS maps internal.corp to an RFC1918 address)."""
+    monitor_id = create_monitor(db)
+    mock_dns["internal.corp"] = ["10.0.0.5"]
+    requested: list[str] = []
+
+    def handler(request):
+        requested.append(str(request.url))
+        if request.url.host == "example.com":
+            return httpx.Response(
+                302, headers={"location": "http://internal.corp/"}, request=request
+            )
+        return httpx.Response(200, request=request)
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_check():
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await app_module.check_once(
+                client, {"id": monitor_id, "url": "https://example.com/"}
+            )
+
+    result = asyncio.run(run_check())
+    assert result["ok"] is False
+    assert "SSRF guard" in result["error"]
+    assert requested == ["https://example.com/"]
+
+
+def test_check_once_follows_public_redirects(db, mock_dns):
+    """Normal public redirects still work: each hop is validated and
+    followed, and the final response is recorded."""
+    monitor_id = create_monitor(db)
+    requested: list[str] = []
+
+    def handler(request):
+        requested.append(str(request.url))
+        if request.url.path == "/":
+            return httpx.Response(302, headers={"location": "/final"}, request=request)
+        return httpx.Response(200, request=request)
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_check():
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await app_module.check_once(
+                client, {"id": monitor_id, "url": "https://example.com/"}
+            )
+
+    result = asyncio.run(run_check())
+    assert result["ok"] is True
+    assert result["status_code"] == 200
+    assert requested == ["https://example.com/", "https://example.com/final"]
+
+
+def test_check_once_caps_redirect_hops(db, mock_dns):
+    """A redirect chain that never ends must fail with a too-many-
+    redirects error after exactly MAX_REDIRECT_HOPS + 1 requests (the
+    initial request plus 10 hops) -- the target of the final redirect is
+    computed but never fetched."""
+    monitor_id = create_monitor(db)
+    requested: list[str] = []
+
+    def handler(request):
+        requested.append(str(request.url))
+        # Every response redirects to the next hop: the chain never ends.
+        return httpx.Response(
+            302, headers={"location": f"/hop/{len(requested)}"}, request=request
+        )
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_check():
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await app_module.check_once(
+                client, {"id": monitor_id, "url": "https://example.com/"}
+            )
+
+    result = asyncio.run(run_check())
+    assert result["ok"] is False
+    assert "too many redirects" in result["error"]
+    assert len(requested) == app_module.MAX_REDIRECT_HOPS + 1
+    assert requested[-1] == "https://example.com/hop/10"
+    # The 11th redirect target was never fetched.
+    assert "https://example.com/hop/11" not in requested
+
+
+def test_check_once_allows_exactly_max_redirect_hops(db, mock_dns):
+    """Boundary: a chain of exactly MAX_REDIRECT_HOPS redirects ending in
+    a 200 succeeds -- initial request plus 10 hops, final status recorded
+    as success."""
+    monitor_id = create_monitor(db)
+    requested: list[str] = []
+
+    def handler(request):
+        requested.append(str(request.url))
+        if len(requested) <= app_module.MAX_REDIRECT_HOPS:
+            # Requests 1..10 redirect to the next hop; the 11th request
+            # (the final hop target) gets the 200.
+            return httpx.Response(
+                302, headers={"location": f"/hop/{len(requested)}"}, request=request
+            )
+        return httpx.Response(200, request=request)
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_check():
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await app_module.check_once(
+                client, {"id": monitor_id, "url": "https://example.com/"}
+            )
+
+    result = asyncio.run(run_check())
+    assert result["ok"] is True
+    assert result["status_code"] == 200
+    assert len(requested) == app_module.MAX_REDIRECT_HOPS + 1
+    assert requested[-1] == "https://example.com/hop/10"
+
+
+def test_check_once_validates_target_before_request(db, mock_dns):
+    """Check-time validation (not just creation-time): a monitor whose
+    host resolves privately -- DNS changed after creation, the rebinding
+    case -- fails before any request is issued."""
+    monitor_id = create_monitor(db)
+    mock_dns["sneaky.example"] = ["192.168.1.1"]
+    requested: list[str] = []
+
+    def handler(request):
+        requested.append(str(request.url))
+        return httpx.Response(200, request=request)
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_check():
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await app_module.check_once(
+                client, {"id": monitor_id, "url": "http://sneaky.example/"}
+            )
+
+    result = asyncio.run(run_check())
+    assert result["ok"] is False
+    assert "SSRF guard" in result["error"]
+    assert requested == []
+
+
+def test_private_urls_allowed_with_opt_out(reload_app_with_env, tmp_path, monkeypatch):
+    """PROJECTFIVE_ALLOW_PRIVATE_URLS disables the guard entirely: a
+    private URL is accepted at creation."""
+    reload_app_with_env({"PROJECTFIVE_ALLOW_PRIVATE_URLS": "true"})
+    assert app_module.ALLOW_PRIVATE_URLS is True
+    use_quiet_scheduler(monkeypatch, tmp_path / "ssrf-optout.db")
+
+    with TestClient(app_module.app) as client:
+        response = client.post(
+            "/api/monitors",
+            json={"name": "lan", "url": "http://192.168.1.10:8080/", "interval_seconds": 60},
+        )
+        assert response.status_code == 201
+
+
+def test_opt_out_lets_private_checks_run(reload_app_with_env, tmp_path, monkeypatch):
+    """With the opt-out set, check_once skips validation too: a monitor
+    pointed at a private address is fetched like before the guard."""
+    reload_app_with_env({"PROJECTFIVE_ALLOW_PRIVATE_URLS": "1"})
+    db_path = tmp_path / "ssrf-optout-check.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    app_module.init_db()
+    conn = sqlite3.connect(db_path)
+    cur = conn.execute(
+        "INSERT INTO monitors (name, url, interval_seconds, created_at)"
+        " VALUES (?, ?, ?, ?)",
+        ("lan", "http://127.0.0.1/", 60, 0.0),
+    )
+    conn.commit()
+    monitor_id = cur.lastrowid
+    conn.close()
+
+    fetched: list[str] = []
+
+    def handler(request):
+        fetched.append(str(request.url))
+        return httpx.Response(200, request=request)
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_check():
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await app_module.check_once(
+                client, {"id": monitor_id, "url": "http://127.0.0.1/"}
+            )
+
+    result = asyncio.run(run_check())
+    assert result["ok"] is True
+    assert fetched == ["http://127.0.0.1/"]
