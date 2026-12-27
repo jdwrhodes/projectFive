@@ -28,18 +28,48 @@ from pydantic import BaseModel, Field
 
 log = logging.getLogger("projectFive")
 
+
+def _env_int(
+    name: str, default: int, minimum: int | None = None, maximum: int | None = None
+) -> int:
+    """Read an integer tunable from the environment, failing fast on bad input.
+
+    An unset variable falls back to *default*. A present-but-unparseable or
+    out-of-range value raises ValueError at import time, so a typo in a
+    PROJECTFIVE_* variable never silently runs the app with a wrong setting.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from None
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}, got {value}")
+    return value
+
+
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.getenv("PROJECTFIVE_DB_PATH", str(BASE_DIR / "monitors.db")))
 STATIC_DIR = BASE_DIR / "static"
 HOST = os.getenv("PROJECTFIVE_HOST", "0.0.0.0")
 PORT = int(os.getenv("PROJECTFIVE_PORT", "8000"))
 
-TICK_SECONDS = 5             # how often the scheduler looks for due monitors
-CHECK_TIMEOUT_SECONDS = 10   # per-request timeout for a check
-HISTORY_WINDOW = 100         # checks used for uptime % / avg latency
-KEEP_PER_MONITOR = 2000      # older checks are pruned beyond this
-FAILURE_THRESHOLD = 2        # consecutive failures needed to mark a monitor DOWN
+# Tunables, configurable via PROJECTFIVE_* variables; the defaults keep the
+# historical hardcoded values (see the Configuration section in README.md).
+TICK_SECONDS = _env_int("PROJECTFIVE_TICK_SECONDS", 5, minimum=1)
+CHECK_TIMEOUT_SECONDS = _env_int("PROJECTFIVE_CHECK_TIMEOUT_SECONDS", 10, minimum=1)
+HISTORY_WINDOW = _env_int("PROJECTFIVE_STATS_WINDOW", 100, minimum=1)
+KEEP_PER_MONITOR = _env_int("PROJECTFIVE_RETENTION_CHECKS", 2000, minimum=1)
+FAILURE_THRESHOLD = _env_int("PROJECTFIVE_FAILURE_THRESHOLD", 2, minimum=1)
+# Reserved for roadmap 3a (degraded state): latency above which an
+# otherwise-up monitor is reported as degraded. No consumer yet.
+DEGRADED_LATENCY_MS = _env_int("PROJECTFIVE_DEGRADED_LATENCY_MS", 2000, minimum=1)
 
+# Fixed by design (roadmap 1c keeps the interval bounds out of env config).
 MIN_INTERVAL = 15
 MAX_INTERVAL = 3600
 
