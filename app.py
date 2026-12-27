@@ -13,8 +13,10 @@ import logging
 import os
 import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlparse
 
 import httpx
@@ -121,11 +123,25 @@ def backfill_monitor_states(conn: sqlite3.Connection) -> None:
                 )
 
 
-def init_db() -> None:
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(
+class Migration(NamedTuple):
+    version: int
+    name: str
+    apply: Callable[[sqlite3.Connection], None]
+
+
+def _migrate_initial_schema(conn: sqlite3.Connection) -> None:
+    """Create the baseline tables and indexes.
+
+    Every statement is guarded with IF NOT EXISTS, so this is a no-op for
+    databases created by older versions of the app: they may already have
+    monitors/checks (without the state columns or the incidents table), and
+    those are upgraded by the later migrations instead of being replaced.
+
+    The statements are executed individually rather than via executescript:
+    executescript() commits any open transaction before running, which
+    would break the per-migration transaction run_migrations() opens.
+    """
+    for statement in (
         """
         CREATE TABLE IF NOT EXISTS monitors (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -135,7 +151,9 @@ def init_db() -> None:
             created_at REAL NOT NULL,
             state TEXT NOT NULL DEFAULT 'unknown',
             consecutive_failures INTEGER NOT NULL DEFAULT 0
-        );
+        )
+        """,
+        """
         CREATE TABLE IF NOT EXISTS checks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
@@ -144,21 +162,37 @@ def init_db() -> None:
             status_code INTEGER,
             latency_ms REAL,
             error TEXT
-        );
+        )
+        """,
+        """
         CREATE TABLE IF NOT EXISTS incidents (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
             started_at REAL NOT NULL,
             resolved_at REAL,
             reason TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_checks_monitor_ts
-            ON checks(monitor_id, ts DESC);
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_open_monitor
-            ON incidents(monitor_id) WHERE resolved_at IS NULL;
+        )
+        """,
         """
-    )
+        CREATE INDEX IF NOT EXISTS idx_checks_monitor_ts
+            ON checks(monitor_id, ts DESC)
+        """,
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_open_monitor
+            ON incidents(monitor_id) WHERE resolved_at IS NULL
+        """,
+    ):
+        conn.execute(statement)
 
+
+def _migrate_state_columns_and_backfill(conn: sqlite3.Connection) -> None:
+    """Add the flap-safe state columns to pre-state databases and infer
+    their initial values from the existing check history.
+
+    Fresh databases already have both columns (migration 1 creates them),
+    so this is a no-op there; only legacy databases get the ALTERs and the
+    backfill, exactly as the ad-hoc upgrade code did before migrations.
+    """
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(monitors)")}
     legacy_schema = "state" not in columns or "consecutive_failures" not in columns
     if "state" not in columns:
@@ -170,8 +204,93 @@ def init_db() -> None:
     if legacy_schema:
         backfill_monitor_states(conn)
 
-    conn.commit()
-    conn.close()
+
+# Ordered list of schema migrations. Append new migrations at the end with
+# the next version number; never edit an already-released migration.
+MIGRATIONS: list[Migration] = [
+    Migration(1, "initial_schema", _migrate_initial_schema),
+    Migration(2, "state_columns_and_backfill", _migrate_state_columns_and_backfill),
+]
+
+
+def run_migrations(conn: sqlite3.Connection) -> None:
+    """Apply every pending migration in version order and record it.
+
+    Design note: applied versions are tracked in a `schema_migrations`
+    table (version, name, applied_at) rather than PRAGMA user_version, so
+    the database is self-documenting -- any SQL client can see which
+    migrations ran and when -- and per-migration metadata stays available
+    without overloading a single integer. Each migration runs at most once
+    per database, which makes init_db() safe to call repeatedly.
+
+    Atomicity: each migration, including its schema_migrations row, runs
+    inside one explicit BEGIN IMMEDIATE ... COMMIT transaction, so an
+    exception or crash mid-migration leaves no version record and no
+    partial DDL/DML behind, and the next init_db() retries the migration
+    from scratch. isolation_level = None disables the sqlite3 module's
+    implicit transaction handling, which would otherwise auto-commit DDL
+    (CREATE TABLE / ALTER TABLE) outside the explicit transaction.
+
+    Concurrency: BEGIN IMMEDIATE takes the write lock up front, and the
+    applied versions are re-checked after it is held, so concurrent
+    init_db() callers (which serialize on the lock, see the busy_timeout
+    in init_db) skip migrations another process recorded in the meantime
+    instead of colliding on the schema_migrations primary key.
+    """
+    conn.isolation_level = None
+
+    for migration in MIGRATIONS:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # Created inside the transaction so a failing first migration
+            # leaves no bookkeeping table behind either.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at REAL NOT NULL
+                )
+                """
+            )
+            # Re-check inside the lock (see docstring).
+            applied = {
+                row["version"]
+                for row in conn.execute("SELECT version FROM schema_migrations")
+            }
+            if migration.version in applied:
+                conn.execute("ROLLBACK")
+                continue
+            log.info(
+                "applying schema migration %d: %s", migration.version, migration.name
+            )
+            migration.apply(conn)
+            conn.execute(
+                """
+                INSERT INTO schema_migrations (version, name, applied_at)
+                VALUES (?, ?, ?)
+                """,
+                (migration.version, migration.name, time.time()),
+            )
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+
+def init_db() -> None:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    # Wait for other writers instead of failing immediately, so concurrent
+    # init_db() calls serialize on the BEGIN IMMEDIATE lock taken by
+    # run_migrations() (which re-checks applied versions inside the lock).
+    conn.execute("PRAGMA busy_timeout = 5000")
+    try:
+        run_migrations(conn)
+    finally:
+        conn.close()
 
 
 def row_to_check(row: sqlite3.Row) -> dict:
