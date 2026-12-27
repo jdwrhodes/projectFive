@@ -112,6 +112,12 @@ policy and a persistent database volume:
 docker compose up -d --build
 ```
 
+The image carries a Docker `HEALTHCHECK`: every 30 s it probes `GET
+/health` on `127.0.0.1` with the container's own Python (stdlib `urllib`,
+no curl), honouring `PROJECTFIVE_PORT` (default 8000). After 3 failed
+probes (5 s timeout, 10 s start period) the container is marked
+`unhealthy`, so a wedged scheduler is visible to Docker/Compose.
+
 The Compose file publishes port `8000` and stores the database in the
 `projectfive-data` named volume. From another device on your Tailscale network,
 open `http://<host-tailscale-ip>:8000`. To publish only on Tailscale, replace
