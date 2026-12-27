@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+import threading
 import time
 
 import httpx
@@ -49,6 +50,64 @@ def incident_rows(db_path, monitor_id):
     ).fetchall()
     conn.close()
     return rows
+
+
+def migration_rows(db_path):
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT version, name FROM schema_migrations ORDER BY version"
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def make_legacy_db(db_path):
+    """Build a pre-migration database: monitors + checks only (no state /
+    consecutive_failures columns, no incidents table) with a check history
+    that implies the monitor is DOWN. Returns the monitor id."""
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE monitors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            interval_seconds INTEGER NOT NULL,
+            created_at REAL NOT NULL
+        );
+        CREATE TABLE checks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+            ts REAL NOT NULL,
+            ok INTEGER NOT NULL,
+            status_code INTEGER,
+            latency_ms REAL,
+            error TEXT
+        );
+        """
+    )
+    monitor_id = conn.execute(
+        """
+        INSERT INTO monitors (name, url, interval_seconds, created_at)
+        VALUES ('legacy', 'https://example.com', 60, 0)
+        """
+    ).lastrowid
+    conn.executemany(
+        """
+        INSERT INTO checks (monitor_id, ts, ok, status_code, latency_ms, error)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (monitor_id, 1, 1, 200, 8, None),
+            (monitor_id, 2, 0, 500, 10, "HTTP 500"),
+            (monitor_id, 3, 0, 500, 10, "HTTP 500"),
+            (monitor_id, 4, 0, 500, 10, "HTTP 500"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    return monitor_id
 
 
 def test_next_verdict_requires_consecutive_failures():
@@ -210,6 +269,292 @@ def test_legacy_schema_is_backfilled(tmp_path, monkeypatch):
     assert len(incidents) == 1
     # The second consecutive failure confirmed the incident.
     assert incidents[0]["started_at"] == 3
+
+
+def test_fresh_db_gets_full_schema_and_latest_version(tmp_path, monkeypatch):
+    db_path = tmp_path / "fresh.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+
+    app_module.init_db()
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    tables = {
+        row["name"]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    assert {"monitors", "checks", "incidents", "schema_migrations"} <= tables
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(monitors)")}
+    assert {"state", "consecutive_failures"} <= columns
+    indexes = {
+        row["name"]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+    }
+    assert {"idx_checks_monitor_ts", "idx_incidents_open_monitor"} <= indexes
+    conn.close()
+
+    expected = [(m.version, m.name) for m in app_module.MIGRATIONS]
+    assert expected, "no migrations defined"
+    recorded = [(r["version"], r["name"]) for r in migration_rows(db_path)]
+    assert recorded == expected
+
+
+def test_legacy_db_is_migrated_and_backfilled(tmp_path, monkeypatch):
+    db_path = tmp_path / "legacy-migrations.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    monitor_id = make_legacy_db(db_path)
+
+    app_module.init_db()
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    tables = {
+        row["name"]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    assert "incidents" in tables
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(monitors)")}
+    assert {"state", "consecutive_failures"} <= columns
+    conn.close()
+
+    expected = [(m.version, m.name) for m in app_module.MIGRATIONS]
+    recorded = [(r["version"], r["name"]) for r in migration_rows(db_path)]
+    assert recorded == expected
+
+    # Backfill inferred the same state/incident as before migrations.
+    row = monitor_row(db_path, monitor_id)
+    assert row["state"] == app_module.STATE_DOWN
+    assert row["consecutive_failures"] == 3
+    incidents = incident_rows(db_path, monitor_id)
+    assert len(incidents) == 1
+    assert incidents[0]["started_at"] == 3
+
+
+def test_init_db_is_idempotent(tmp_path, monkeypatch):
+    db_path = tmp_path / "twice.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    monitor_id = make_legacy_db(db_path)
+
+    app_module.init_db()
+    first_run = migration_rows(db_path)
+    assert len(first_run) == len(app_module.MIGRATIONS)
+
+    # Simulate the monitor recovering after the backfill: if the second
+    # init_db() re-ran the backfill migration it would flip the state back
+    # to DOWN and open a duplicate incident.
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "UPDATE monitors SET state = 'up', consecutive_failures = 0 WHERE id = ?",
+        (monitor_id,),
+    )
+    conn.execute(
+        "UPDATE incidents SET resolved_at = 10 WHERE monitor_id = ?", (monitor_id,)
+    )
+    conn.commit()
+    conn.close()
+
+    app_module.init_db()
+
+    assert migration_rows(db_path) == first_run
+    row = monitor_row(db_path, monitor_id)
+    assert row["state"] == app_module.STATE_UP
+    assert row["consecutive_failures"] == 0
+    incidents = incident_rows(db_path, monitor_id)
+    assert len(incidents) == 1
+    assert incidents[0]["resolved_at"] == 10
+
+
+def test_failed_migration_rolls_back_and_retry_backfills(tmp_path, monkeypatch):
+    db_path = tmp_path / "failing.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    monitor_id = make_legacy_db(db_path)
+    real_backfill = app_module.backfill_monitor_states
+
+    def explode(conn):
+        raise RuntimeError("backfill exploded")
+
+    monkeypatch.setattr(app_module, "backfill_monitor_states", explode)
+    with pytest.raises(RuntimeError, match="backfill exploded"):
+        app_module.init_db()
+
+    # Migration 1 committed on its own; migration 2 failed, so it left no
+    # version record and its ALTER TABLEs were rolled back with the failed
+    # transaction (a crash between the ALTERs and the version insert must
+    # not silently skip the backfill on the next run).
+    versions = [r["version"] for r in migration_rows(db_path)]
+    assert 1 in versions
+    assert 2 not in versions
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(monitors)")}
+    conn.close()
+    assert "state" not in columns
+    assert "consecutive_failures" not in columns
+
+    # A later successful init_db() performs the full upgrade.
+    monkeypatch.setattr(app_module, "backfill_monitor_states", real_backfill)
+    app_module.init_db()
+
+    row = monitor_row(db_path, monitor_id)
+    assert row["state"] == app_module.STATE_DOWN
+    assert row["consecutive_failures"] == 3
+    incidents = incident_rows(db_path, monitor_id)
+    assert len(incidents) == 1
+    assert incidents[0]["started_at"] == 3
+    recorded = [(r["version"], r["name"]) for r in migration_rows(db_path)]
+    assert recorded == [(m.version, m.name) for m in app_module.MIGRATIONS]
+
+
+def test_monitors_only_legacy_db_is_upgraded(tmp_path, monkeypatch):
+    db_path = tmp_path / "monitors-only.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE monitors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            interval_seconds INTEGER NOT NULL,
+            created_at REAL NOT NULL
+        )
+        """
+    )
+    monitor_id = conn.execute(
+        """
+        INSERT INTO monitors (name, url, interval_seconds, created_at)
+        VALUES ('ancient', 'https://example.com', 60, 0)
+        """
+    ).lastrowid
+    conn.commit()
+    conn.close()
+
+    app_module.init_db()
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    tables = {
+        row["name"]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    conn.close()
+    assert {"monitors", "checks", "incidents", "schema_migrations"} <= tables
+    # No check history exists, so the backfill leaves the column defaults.
+    row = monitor_row(db_path, monitor_id)
+    assert row["state"] == app_module.STATE_UNKNOWN
+    assert row["consecutive_failures"] == 0
+    assert incident_rows(db_path, monitor_id) == []
+    recorded = [(r["version"], r["name"]) for r in migration_rows(db_path)]
+    assert recorded == [(m.version, m.name) for m in app_module.MIGRATIONS]
+
+
+def test_zero_byte_db_file_is_initialized(tmp_path, monkeypatch):
+    db_path = tmp_path / "zero-bytes.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    db_path.write_bytes(b"")
+
+    app_module.init_db()
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    tables = {
+        row["name"]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    conn.close()
+    assert {"monitors", "checks", "incidents", "schema_migrations"} <= tables
+    recorded = [(r["version"], r["name"]) for r in migration_rows(db_path)]
+    assert recorded == [(m.version, m.name) for m in app_module.MIGRATIONS]
+
+
+def test_partial_column_db_gets_missing_column_and_backfill(tmp_path, monkeypatch):
+    db_path = tmp_path / "partial.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE monitors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            interval_seconds INTEGER NOT NULL,
+            created_at REAL NOT NULL,
+            state TEXT NOT NULL DEFAULT 'unknown'
+        );
+        CREATE TABLE checks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+            ts REAL NOT NULL,
+            ok INTEGER NOT NULL,
+            status_code INTEGER,
+            latency_ms REAL,
+            error TEXT
+        );
+        """
+    )
+    monitor_id = conn.execute(
+        """
+        INSERT INTO monitors (name, url, interval_seconds, created_at, state)
+        VALUES ('partial', 'https://example.com', 60, 0, 'unknown')
+        """
+    ).lastrowid
+    conn.executemany(
+        """
+        INSERT INTO checks (monitor_id, ts, ok, status_code, latency_ms, error)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (monitor_id, 1, 1, 200, 8, None),
+            (monitor_id, 2, 0, 500, 10, "HTTP 500"),
+            (monitor_id, 3, 0, 500, 10, "HTTP 500"),
+            (monitor_id, 4, 0, 500, 10, "HTTP 500"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    app_module.init_db()
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(monitors)")}
+    conn.close()
+    assert {"state", "consecutive_failures"} <= columns
+    row = monitor_row(db_path, monitor_id)
+    assert row["state"] == app_module.STATE_DOWN
+    assert row["consecutive_failures"] == 3
+    incidents = incident_rows(db_path, monitor_id)
+    assert len(incidents) == 1
+    assert incidents[0]["started_at"] == 3
+    recorded = [(r["version"], r["name"]) for r in migration_rows(db_path)]
+    assert recorded == [(m.version, m.name) for m in app_module.MIGRATIONS]
+
+
+def test_concurrent_init_db_calls_serialize(tmp_path, monkeypatch):
+    db_path = tmp_path / "concurrent.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+
+    errors = []
+
+    def run_init():
+        try:
+            app_module.init_db()
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run_init) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)
+
+    # BEGIN IMMEDIATE + busy_timeout serialize the callers; each re-checks
+    # the recorded versions inside the lock, so no caller fails on a
+    # duplicate schema_migrations insert and every migration ran once.
+    assert errors == []
+    recorded = [(r["version"], r["name"]) for r in migration_rows(db_path)]
+    assert recorded == [(m.version, m.name) for m in app_module.MIGRATIONS]
 
 
 def test_health_endpoint(tmp_path, monkeypatch):
