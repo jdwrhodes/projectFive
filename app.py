@@ -52,6 +52,22 @@ def _env_int(
     return value
 
 
+def _env_dir(name: str) -> Path | None:
+    """Read a directory path from the environment, failing fast on bad input.
+
+    An unset variable returns None (callers apply their own default). A
+    present-but-blank value raises ValueError at import time, matching the
+    fail-fast contract of _env_int().
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    value = raw.strip()
+    if not value:
+        raise ValueError(f"{name} must not be blank")
+    return Path(value)
+
+
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.getenv("PROJECTFIVE_DB_PATH", str(BASE_DIR / "monitors.db")))
 STATIC_DIR = BASE_DIR / "static"
@@ -68,6 +84,15 @@ FAILURE_THRESHOLD = _env_int("PROJECTFIVE_FAILURE_THRESHOLD", 2, minimum=1)
 # Reserved for roadmap 3a (degraded state): latency above which an
 # otherwise-up monitor is reported as degraded. No consumer yet.
 DEGRADED_LATENCY_MS = _env_int("PROJECTFIVE_DEGRADED_LATENCY_MS", 2000, minimum=1)
+
+# Durability (roadmap 1d): periodic snapshots of the SQLite database,
+# written with the online backup API and pruned to the newest BACKUP_KEEP
+# files. BACKUP_DIR is a path rather than an integer, so it is parsed by
+# _env_dir(); None means "a backups directory next to the database file"
+# (see resolve_backup_dir()).
+BACKUP_DIR = _env_dir("PROJECTFIVE_BACKUP_DIR")
+BACKUP_INTERVAL_SECONDS = _env_int("PROJECTFIVE_BACKUP_INTERVAL_SECONDS", 3600, minimum=1)
+BACKUP_KEEP = _env_int("PROJECTFIVE_BACKUP_KEEP", 7, minimum=1)
 
 # Fixed by design (roadmap 1c keeps the interval bounds out of env config).
 MIN_INTERVAL = 15
@@ -312,15 +337,114 @@ def run_migrations(conn: sqlite3.Connection) -> None:
 def init_db() -> None:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    # Wait for other writers instead of failing immediately, so concurrent
-    # init_db() calls serialize on the BEGIN IMMEDIATE lock taken by
-    # run_migrations() (which re-checks applied versions inside the lock).
-    conn.execute("PRAGMA busy_timeout = 5000")
     try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        # Wait for other writers instead of failing immediately, so concurrent
+        # init_db() calls serialize on the BEGIN IMMEDIATE lock taken by
+        # run_migrations() (which re-checks applied versions inside the lock).
+        conn.execute("PRAGMA busy_timeout = 5000")
+        # WAL journaling (roadmap 1d): readers never block the writer and the
+        # writer never blocks readers, which keeps the online backups (and any
+        # SQL client peeking at the database) from interfering with checks.
+        # WAL is a persistent property of the database file, so setting it
+        # here once is enough -- every later connection inherits it. It runs
+        # outside any transaction (the pragma may not run inside one) and
+        # before the migrations. synchronous is deliberately left at its FULL
+        # default: WAL alone gives the concurrency benefit, and lowering it
+        # would trade committed-check durability on power loss for speed this
+        # single-writer app does not need.
+        #
+        # The delete->WAL switch needs a brief exclusive lock that the busy
+        # handler does not cover, and the pragma does not necessarily raise
+        # when the switch cannot complete -- it *returns the current mode*
+        # instead. A caller losing the race to a concurrent init_db() can
+        # therefore get "database is locked" or a "delete" return. Both
+        # failure shapes are retried until the deadline (the winner holds the
+        # lock only for the switch itself), and only a "wal" return proceeds:
+        # the migrations must never run on a database that is not in WAL mode.
+        deadline = time.monotonic() + 5.0
+        wal_error: sqlite3.OperationalError | None = None
+        mode: str | None = None
+        while True:
+            try:
+                mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            except sqlite3.OperationalError as exc:
+                if wal_error is None:
+                    wal_error = exc
+            else:
+                if str(mode).lower() == "wal":
+                    break
+            if time.monotonic() >= deadline:
+                if wal_error is not None:
+                    raise wal_error
+                raise RuntimeError(
+                    f"could not enable WAL journal mode (still {mode!r})"
+                )
+            time.sleep(0.05)
         run_migrations(conn)
     finally:
         conn.close()
+
+
+def resolve_backup_dir() -> Path:
+    """Directory holding the periodic backups: PROJECTFIVE_BACKUP_DIR when
+    set, otherwise a "backups" directory next to the database file. Resolved
+    on demand so a reconfigured DB_PATH takes effect."""
+    return BACKUP_DIR if BACKUP_DIR is not None else DB_PATH.parent / "backups"
+
+
+def backup_database(
+    db_path: Path | str,
+    backup_dir: Path | str,
+    keep: int,
+    timestamp: str | None = None,
+) -> Path:
+    """Snapshot *db_path* into *backup_dir* with the SQLite online backup API.
+
+    The source is opened read-only and copied page by page through
+    Connection.backup(), which produces a consistent snapshot without
+    disturbing the live app's connections: under WAL a backup reader never
+    blocks the checker's writes, and the read-only source connection can
+    never modify the database. The result is a self-contained copy of the
+    database -- copying a backup file back over the database path restores
+    it (that is the restore procedure; no restore endpoint exists).
+
+    Filenames are timestamped (``monitors-YYYYMMDD-HHMMSS.db``, UTC) so
+    sorting them orders backups chronologically; after each backup the
+    directory is pruned to the newest *keep* files. *timestamp* overrides
+    the stamp in the filename (tests use it for deterministic names).
+    """
+    source_path = Path(db_path)
+    target_dir = Path(backup_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if timestamp is None:
+        timestamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    target_path = target_dir / f"monitors-{timestamp}.db"
+
+    source = sqlite3.connect(source_path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        target = sqlite3.connect(target_path)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+    except BaseException:
+        # A failed backup must not leave a partial file behind: pruning
+        # would count it as a valid (newest) backup and a restore would
+        # trip over it.
+        target_path.unlink(missing_ok=True)
+        raise
+    finally:
+        source.close()
+
+    # Prune to the newest *keep* backups. The timestamped names sort
+    # chronologically, so the oldest files are the leading ones. Only
+    # files with the backup prefix are touched; the directory is dedicated
+    # to backups.
+    backups = sorted(target_dir.glob("monitors-*.db"))
+    for stale in backups[: max(0, len(backups) - keep)]:
+        stale.unlink()
+    return target_path
 
 
 def row_to_check(row: sqlite3.Row) -> dict:
@@ -544,6 +668,23 @@ async def scheduler_loop(app: FastAPI) -> None:
         await asyncio.sleep(TICK_SECONDS)
 
 
+async def backup_loop() -> None:
+    """Periodic database backups (roadmap 1d).
+
+    Sleeps BACKUP_INTERVAL_SECONDS between runs, so a backup never runs
+    more often than the configured interval (and not at startup, which
+    keeps restarts cheap). A failing backup is logged and skipped -- it
+    must never take the app down.
+    """
+    while True:
+        await asyncio.sleep(BACKUP_INTERVAL_SECONDS)
+        try:
+            path = backup_database(DB_PATH, resolve_backup_dir(), BACKUP_KEEP)
+            log.info("wrote database backup %s", path)
+        except Exception:
+            log.exception("database backup failed")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
@@ -555,14 +696,26 @@ async def lifespan(app: FastAPI):
     app.state.last_tick = time.time()
     app.state.scheduler_running = True
     task = asyncio.create_task(scheduler_loop(app))
+    backup_task = asyncio.create_task(backup_loop())
     log.info("uptime scheduler started (tick=%ss)", TICK_SECONDS)
+    log.info(
+        "backup loop started (interval=%ss keep=%s dir=%s)",
+        BACKUP_INTERVAL_SECONDS,
+        BACKUP_KEEP,
+        resolve_backup_dir(),
+    )
     try:
         yield
     finally:
         app.state.scheduler_running = False
         task.cancel()
+        backup_task.cancel()
         try:
             await task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await backup_task
         except asyncio.CancelledError:
             pass
         await app.state.http.aclose()

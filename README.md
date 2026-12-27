@@ -123,7 +123,8 @@ firewall rules.
 Everything the app tunes is configurable through `PROJECTFIVE_*` environment
 variables. The integer settings are validated at startup: a non-integer or
 out-of-range value raises a `ValueError` immediately instead of silently
-running the app with a wrong setting.
+running the app with a wrong setting (path settings reject blank values the
+same way).
 
 | Variable | Default | Valid values | Meaning |
 | --- | --- | --- | --- |
@@ -136,6 +137,20 @@ running the app with a wrong setting.
 | `PROJECTFIVE_STATS_WINDOW` | `100` | integer ≥ 1 | Checks used for uptime % and average latency |
 | `PROJECTFIVE_RETENTION_CHECKS` | `2000` | integer ≥ 1 | Check history kept per monitor (older checks are pruned) |
 | `PROJECTFIVE_DEGRADED_LATENCY_MS` | `2000` | integer ≥ 1 | Reserved for the upcoming degraded state (roadmap 3a); not consumed yet |
+| `PROJECTFIVE_BACKUP_DIR` | `backups/` next to the database file | path | Where periodic database backups are written |
+| `PROJECTFIVE_BACKUP_INTERVAL_SECONDS` | `3600` | integer ≥ 1 | How often a database backup runs |
+| `PROJECTFIVE_BACKUP_KEEP` | `7` | integer ≥ 1 | Number of newest backups kept (older ones are pruned) |
 
 Monitor intervals stay 15 s – 1 h (`MIN_INTERVAL` / `MAX_INTERVAL` in
 `app.py`), chosen per monitor in the UI; those bounds are fixed by design.
+
+### Durability
+
+The database runs in WAL journal mode, so live checks never block backups
+(or any other reader) and vice versa. Every `PROJECTFIVE_BACKUP_INTERVAL_SECONDS`
+a background task snapshots the database into `PROJECTFIVE_BACKUP_DIR` with
+the SQLite online backup API, naming files `monitors-YYYYMMDD-HHMMSS.db`
+(UTC) and pruning the directory to the newest `PROJECTFIVE_BACKUP_KEEP`
+files. A failing backup is logged and skipped; it never affects the app.
+Each backup file is a self-contained copy of the database: to restore,
+stop the app and copy the newest backup over the database path.
