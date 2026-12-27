@@ -19,6 +19,10 @@ Continues the app series started in
   database volume and restart policy.
 - Made the bind address, port, and database path configurable; the default is
   now `0.0.0.0:8000`.
+- Made the remaining tunables (scheduler tick, check timeout, failure
+  threshold, stats window, retained history, and a reserved degraded-latency
+  threshold) configurable via `PROJECTFIVE_*` environment variables, with
+  fail-fast validation; see Configuration.
 
 ## Setup
 
@@ -116,11 +120,22 @@ firewall rules.
 
 ## Configuration
 
-Tunables live at the top of `app.py`: scheduler tick (5 s), check timeout
-(10 s), stats window (100 checks), retained history (2000 per monitor), and
-consecutive-failure threshold (2). Monitor intervals are 15 s – 1 h, chosen
-per monitor in the UI.
+Everything the app tunes is configurable through `PROJECTFIVE_*` environment
+variables. The integer settings are validated at startup: a non-integer or
+out-of-range value raises a `ValueError` immediately instead of silently
+running the app with a wrong setting.
 
-Environment overrides are `PROJECTFIVE_HOST` (default `0.0.0.0`),
-`PROJECTFIVE_PORT` (default `8000`), and `PROJECTFIVE_DB_PATH` (defaults to
-`monitors.db` next to `app.py`; Compose uses `/data/monitors.db`).
+| Variable | Default | Valid values | Meaning |
+| --- | --- | --- | --- |
+| `PROJECTFIVE_HOST` | `0.0.0.0` | bind address | Address the server listens on |
+| `PROJECTFIVE_PORT` | `8000` | port | TCP port the server listens on |
+| `PROJECTFIVE_DB_PATH` | `monitors.db` next to `app.py` | path | SQLite database file (Compose uses `/data/monitors.db`) |
+| `PROJECTFIVE_TICK_SECONDS` | `5` | integer ≥ 1 | How often the scheduler looks for due monitors |
+| `PROJECTFIVE_CHECK_TIMEOUT_SECONDS` | `10` | integer ≥ 1 | Per-request HTTP timeout for a check |
+| `PROJECTFIVE_FAILURE_THRESHOLD` | `2` | integer ≥ 1 | Consecutive failures before a monitor is marked DOWN |
+| `PROJECTFIVE_STATS_WINDOW` | `100` | integer ≥ 1 | Checks used for uptime % and average latency |
+| `PROJECTFIVE_RETENTION_CHECKS` | `2000` | integer ≥ 1 | Check history kept per monitor (older checks are pruned) |
+| `PROJECTFIVE_DEGRADED_LATENCY_MS` | `2000` | integer ≥ 1 | Reserved for the upcoming degraded state (roadmap 3a); not consumed yet |
+
+Monitor intervals stay 15 s – 1 h (`MIN_INTERVAL` / `MAX_INTERVAL` in
+`app.py`), chosen per monitor in the UI; those bounds are fixed by design.

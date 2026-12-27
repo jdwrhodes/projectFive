@@ -1,4 +1,6 @@
 import asyncio
+import importlib
+import os
 import sqlite3
 import threading
 import time
@@ -8,6 +10,45 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app as app_module
+
+# Every PROJECTFIVE_* variable the app reads at import time. The env-config
+# tests clear all of them before reloading so they see a known state.
+ENV_CONFIG_VARS = (
+    "PROJECTFIVE_HOST",
+    "PROJECTFIVE_PORT",
+    "PROJECTFIVE_DB_PATH",
+    "PROJECTFIVE_TICK_SECONDS",
+    "PROJECTFIVE_CHECK_TIMEOUT_SECONDS",
+    "PROJECTFIVE_FAILURE_THRESHOLD",
+    "PROJECTFIVE_STATS_WINDOW",
+    "PROJECTFIVE_RETENTION_CHECKS",
+    "PROJECTFIVE_DEGRADED_LATENCY_MS",
+)
+
+
+@pytest.fixture
+def reload_app_with_env():
+    """Reload app_module so its constants are re-read from the environment.
+
+    The returned callable takes a dict of PROJECTFIVE_* overrides; every
+    other PROJECTFIVE_* variable is cleared first so the test sees a known
+    state. The environment and the module constants are restored afterwards
+    so other tests are unaffected.
+    """
+    saved = {name: os.environ[name] for name in ENV_CONFIG_VARS if name in os.environ}
+
+    def reload_with(overrides):
+        for name in ENV_CONFIG_VARS:
+            os.environ.pop(name, None)
+        os.environ.update({name: str(value) for name, value in overrides.items()})
+        importlib.reload(app_module)
+
+    yield reload_with
+
+    for name in ENV_CONFIG_VARS:
+        os.environ.pop(name, None)
+    os.environ.update(saved)
+    importlib.reload(app_module)
 
 
 @pytest.fixture
@@ -616,3 +657,126 @@ def test_api_crud_and_incidents(tmp_path, monkeypatch):
 
         assert client.delete(f"/api/monitors/{monitor_id}").status_code == 204
         assert client.get(f"/api/monitors/{monitor_id}/incidents").status_code == 404
+
+
+def test_env_int_helper(monkeypatch):
+    helper = app_module._env_int
+
+    # Unset -> default; no range constraints apply to the default.
+    monkeypatch.delenv("PROJECTFIVE_HELPER_TEST", raising=False)
+    assert helper("PROJECTFIVE_HELPER_TEST", 5) == 5
+    assert helper("PROJECTFIVE_HELPER_TEST", 5, minimum=100, maximum=100) == 5
+
+    monkeypatch.setenv("PROJECTFIVE_HELPER_TEST", "42")
+    assert helper("PROJECTFIVE_HELPER_TEST", 5) == 42
+    assert helper("PROJECTFIVE_HELPER_TEST", 1, minimum=42, maximum=42) == 42
+
+    # Non-numeric and out-of-range values fail fast with a clear message.
+    monkeypatch.setenv("PROJECTFIVE_HELPER_TEST", "nope")
+    with pytest.raises(ValueError, match="PROJECTFIVE_HELPER_TEST"):
+        helper("PROJECTFIVE_HELPER_TEST", 5)
+    monkeypatch.setenv("PROJECTFIVE_HELPER_TEST", "")
+    with pytest.raises(ValueError, match="PROJECTFIVE_HELPER_TEST"):
+        helper("PROJECTFIVE_HELPER_TEST", 5)
+    monkeypatch.setenv("PROJECTFIVE_HELPER_TEST", "0")
+    with pytest.raises(ValueError, match=r"must be >= 1"):
+        helper("PROJECTFIVE_HELPER_TEST", 1, minimum=1)
+    monkeypatch.setenv("PROJECTFIVE_HELPER_TEST", "11")
+    with pytest.raises(ValueError, match=r"must be <= 10"):
+        helper("PROJECTFIVE_HELPER_TEST", 1, minimum=1, maximum=10)
+
+
+def test_config_defaults_without_env(reload_app_with_env):
+    reload_app_with_env({})
+    assert app_module.TICK_SECONDS == 5
+    assert app_module.CHECK_TIMEOUT_SECONDS == 10
+    assert app_module.FAILURE_THRESHOLD == 2
+    assert app_module.HISTORY_WINDOW == 100
+    assert app_module.KEEP_PER_MONITOR == 2000
+    assert app_module.DEGRADED_LATENCY_MS == 2000
+    # Pre-existing env config and the fixed interval bounds are unchanged.
+    assert app_module.HOST == "0.0.0.0"
+    assert app_module.PORT == 8000
+    assert app_module.DB_PATH == app_module.BASE_DIR / "monitors.db"
+    assert app_module.MIN_INTERVAL == 15
+    assert app_module.MAX_INTERVAL == 3600
+
+
+def test_config_env_overrides(reload_app_with_env):
+    reload_app_with_env(
+        {
+            "PROJECTFIVE_TICK_SECONDS": 7,
+            "PROJECTFIVE_CHECK_TIMEOUT_SECONDS": 3,
+            "PROJECTFIVE_FAILURE_THRESHOLD": 3,
+            "PROJECTFIVE_STATS_WINDOW": 25,
+            "PROJECTFIVE_RETENTION_CHECKS": 50,
+            "PROJECTFIVE_DEGRADED_LATENCY_MS": 750,
+            "PROJECTFIVE_HOST": "127.0.0.1",
+            "PROJECTFIVE_PORT": 9001,
+        }
+    )
+    assert app_module.TICK_SECONDS == 7
+    assert app_module.CHECK_TIMEOUT_SECONDS == 3
+    assert app_module.FAILURE_THRESHOLD == 3
+    assert app_module.HISTORY_WINDOW == 25
+    assert app_module.KEEP_PER_MONITOR == 50
+    assert app_module.DEGRADED_LATENCY_MS == 750
+    assert app_module.HOST == "127.0.0.1"
+    assert app_module.PORT == 9001
+
+
+@pytest.mark.parametrize(
+    "var, value",
+    [
+        ("PROJECTFIVE_TICK_SECONDS", "abc"),
+        ("PROJECTFIVE_TICK_SECONDS", ""),
+        ("PROJECTFIVE_TICK_SECONDS", "0"),
+        ("PROJECTFIVE_CHECK_TIMEOUT_SECONDS", "-1"),
+        ("PROJECTFIVE_FAILURE_THRESHOLD", "0"),
+        ("PROJECTFIVE_STATS_WINDOW", "0"),
+        ("PROJECTFIVE_RETENTION_CHECKS", "0"),
+        ("PROJECTFIVE_DEGRADED_LATENCY_MS", "0"),
+    ],
+)
+def test_invalid_config_fails_fast(reload_app_with_env, var, value):
+    with pytest.raises(ValueError, match=var):
+        reload_app_with_env({var: value})
+
+
+def test_failure_threshold_override_changes_verdict(reload_app_with_env):
+    reload_app_with_env({"PROJECTFIVE_FAILURE_THRESHOLD": 3})
+    # With a threshold of 3, two failures are no longer enough to go DOWN.
+    assert app_module.next_verdict(app_module.STATE_UNKNOWN, 0, False) == (
+        app_module.STATE_UNKNOWN,
+        1,
+    )
+    assert app_module.next_verdict(app_module.STATE_UNKNOWN, 1, False) == (
+        app_module.STATE_UNKNOWN,
+        2,
+    )
+    assert app_module.next_verdict(app_module.STATE_UNKNOWN, 2, False) == (
+        app_module.STATE_DOWN,
+        3,
+    )
+
+
+def test_retention_override_prunes_history(reload_app_with_env, tmp_path, monkeypatch):
+    reload_app_with_env({"PROJECTFIVE_RETENTION_CHECKS": 2})
+    db_path = tmp_path / "retention.db"
+    monkeypatch.setattr(app_module, "DB_PATH", db_path)
+    app_module.init_db()
+    monitor_id = create_monitor(db_path)
+
+    for i in range(4):
+        app_module.record_check(monitor_id, float(i), True, 200, 5.0, None)
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        ids = [row["id"] for row in conn.execute("SELECT id FROM checks ORDER BY id")]
+    finally:
+        conn.close()
+    # With the default retention (2000) all four checks would be kept; the
+    # low override must actually prune, keeping only the newest ones.
+    assert len(ids) <= 2
+    assert ids[-1] == 4
