@@ -27,6 +27,11 @@ Continues the app series started in
   every `/api/*` route behind a bearer token, and `PROJECTFIVE_VIEWER_TOKEN`
   adds a read-only token on top. Off by default; see Configuration →
   Authentication.
+- Added in-memory rate limiting for mutating API endpoints (roadmap 2b):
+  `PROJECTFIVE_RATE_LIMIT_REQUESTS` per `PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS`
+  per client IP on create/check/check-all/delete, answered with 429 +
+  `Retry-After`. GETs, `/health`, and the UI are never limited; see
+  Configuration → Rate limiting.
 
 ## Setup
 
@@ -158,6 +163,8 @@ same way).
 | `PROJECTFIVE_BACKUP_KEEP` | `7` | integer ≥ 1 | Number of newest backups kept (older ones are pruned) |
 | `PROJECTFIVE_ADMIN_TOKEN` | *(unset — auth off)* | token string | Enables API authentication; when set, every `/api/*` route requires it as a bearer token (see *Authentication* below) |
 | `PROJECTFIVE_VIEWER_TOKEN` | *(unset)* | token string | Read-only API token (GET `/api/*` only); only valid together with `PROJECTFIVE_ADMIN_TOKEN` |
+| `PROJECTFIVE_RATE_LIMIT_REQUESTS` | `30` | integer ≥ 1 | Mutating API requests allowed per client IP per window (see *Rate limiting* below) |
+| `PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS` | `60` | integer ≥ 1 | Length of the sliding window the mutating-request limit applies to |
 
 Monitor intervals stay 15 s – 1 h (`MIN_INTERVAL` / `MAX_INTERVAL` in
 `app.py`), chosen per monitor in the UI; those bounds are fixed by design.
@@ -183,6 +190,23 @@ every `/api/*` route via an `Authorization: Bearer <token>` header:
 
 Blank or whitespace-only values count as unset, so clearing a token variable
 disables auth the same way unsetting it does.
+
+### Rate limiting
+
+The mutating endpoints (`POST /api/monitors`, `POST /api/monitors/{id}/check`,
+`POST /api/check-all`, `DELETE /api/monitors/{id}`) are rate limited so this
+server can't be used to hammer the monitored sites: at most
+`PROJECTFIVE_RATE_LIMIT_REQUESTS` (default 30) mutating requests per
+`PROJECTFIVE_RATE_LIMIT_WINDOW_SECONDS` (default 60) per client IP, in a
+sliding window held in memory (reset on restart). Requests over the limit
+get **429** with a `Retry-After` header (seconds until the oldest request in
+the window expires).
+
+Only mutations are limited: GET `/api/*`, `/health`, and the static status
+page are never rate limited, so the page keeps polling normally. The limit
+applies to the admin token too — it protects the monitored sites, not the
+caller — and each client IP gets its own budget. Unauthenticated requests
+refused by auth (401/403) don't spend any budget.
 
 ### Durability
 
